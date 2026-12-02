@@ -1,0 +1,3 @@
+[submodule "map-viewer"]
+	path = map-viewer
+	url = https://github.com/Visznia/map-viewer.git
