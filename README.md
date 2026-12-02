@@ -53,22 +53,37 @@ wyłącza poranną mgłę.
 
 ## Model jazdy
 
-Skręt wykorzystuje model rowerowy: prędkość kątowa wynika z prędkości wzdłużnej,
-kąta kół i rozstawu osi (`yawRate = speed * tan(steerAngle) / wheelbase`).
-Kąt skrętu maleje wraz z prędkością, a limit przyspieszenia poprzecznego ogranicza
-nadmiernie ciasne skręty. Napęd i hamowanie są siłami Rapiera w N; siły są czyszczone
-na początku każdej klatki fizyki, ponieważ Rapier zachowuje je między krokami symulacji.
-Podłoże pozostaje kolizyjne, ale ma zerowe tarcie kontaktowe: przyczepność opon jest
-modelowana osobno, zamiast blokować napęd tarciem całego podwozia.
+Napęd ma ograniczoną moc (`enginePower`, W): siła napędowa to `min(maxDriveForce, P / v)`,
+więc auto mocno rusza i coraz wolniej przyspiesza (0–100 km/h ok. 9 s). Prędkość
+maksymalną (ok. 133 km/h, twardy limit `maxSpeed`) wyznacza opór powietrza (`dragCoefficient · v²`)
+oraz opór toczenia; bez gazu działa hamowanie silnikiem. Gaz i hamulec narastają płynnie
+(`throttleRise`, `brakeRise`), hamulce nigdy nie pchają auta do tyłu, a `S` po zatrzymaniu
+przełącza na wsteczny. Z 50 km/h auto zatrzymuje się na ok. 14 m.
+
+Skręt to model rowerowy z kątami znoszenia opon: przednia i tylna oś dają siłę boczną
+`−Cα · α` (`corneringStiffnessFront/Rear`), ograniczoną przyczepnością `μ · nacisk osi`
+(`tireFriction`, rozkład masy `frontAxleShare`). Siły przyspieszają auto bokiem i obracają je
+przez moment i bezwładność, więc auto wchodzi w zakręt płynnie, a na granicy przyczepności
+podsterowuje lub wpada w poślizg. Skręcone przednie koło hamuje auto w zakręcie. Ręczny
+(`Spacja`) odbiera tylnej osi część przyczepności (`handbrakeRearGrip`) i pozwala wprowadzić
+auto w poślizg. Poniżej ok. 3–6 m/s (i na wstecznym) model płynnie przechodzi w skręt
+kinematyczny (`v · tan δ / rozstaw osi`). Kąt skrętu maleje z prędkością, a kierownica
+wraca do środka szybciej, niż się skręca. Nadwozie przechyla się w zakrętach i nurkuje przy
+hamowaniu (`bodyRoll`, `bodyPitch`, wyłącznie wizualnie). Siły są czyszczone na początku
+każdego kroku fizyki (Rapier zachowuje je między krokami); podłoże ma zerowe tarcie
+kontaktowe, bo przyczepność opon jest modelowana osobno. Fizyka liczy się ze stałym
+krokiem 60 Hz, a obraz interpoluje położenie auta między krokami.
+
+Charakterystykę sprawdzają testy symulacyjne w `tests/driving.test.js`.
 
 Model skrętu: [Tesla Roadster Sim — tyres.js](https://github.com/ozgrozer/tesla-roadster-sim/blob/main/js/sim/tyres.js).
 Semantyka sił i masy: [Rapier — rigid bodies](https://rapier.rs/docs/user_guides/javascript/rigid_bodies/#forces-and-impulses).
 
 ## Sterowanie
 
-- `W` — przyspieszanie
-- `S` — cofanie i hamowanie
-- `A` / `D` — skręt
+- `W` / `↑` — przyspieszanie
+- `S` / `↓` — hamowanie, po zatrzymaniu cofanie
+- `A` / `D` / `←` / `→` — skręt
 - `Spacja` — hamulec ręczny
 - `R` — reset pojazdu
 - `Scroll` — zmiana odległości kamery
@@ -179,7 +194,8 @@ kępki trawy.
   losowe okna i reflektory auta. Deszcz to smugi wokół kamery i stopniowo mokra,
   błyszcząca nawierzchnia z kałużami; rano pojawia się mgła.
 - **Materiały PBR** (`client/textures.js`): proceduralne tekstury z mapami normalnych i
-  chropowatości — asfalt z pęknięciami, kostka brukowa, tynk, dachówka, siatka ogrodzeniowa;
+  chropowatości — trawnik (źdźbła, koniczyna, suche źdźbła; powtarzalność rozbija shader
+  drugą, obróconą próbką i dużymi plamami suchej i soczystej trawy), asfalt z pęknięciami, kostka brukowa, tynk, dachówka, siatka ogrodzeniowa;
   UV w metrach, kolory z tagów OSM barwią tekstury.
 - **Fasady w shaderze** (`client/materialShaders.js`): okna, ramy, parapety, cokół i drzwi
   wynikają z wysokości i rodzaju budynku (cegła, drewno, wielka płyta, tynk); szyby odbijają

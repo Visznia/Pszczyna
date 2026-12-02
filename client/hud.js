@@ -1,37 +1,16 @@
 export function createHud(app) {
   app.insertAdjacentHTML("beforeend", `
     <div id="loading"><div class="loader-card"><strong>Pszczyna Drive 3D</strong><span>Ładowanie rzeczywistego fragmentu miasta...</span></div></div>
-    <div id="status">W/S — jazda · A/D — skręt · Spacja — hamulec · R — reset · scroll — kamera</div>
+    <div id="status">W/S — jazda · A/D — skręt · Spacja — ręczny · R — reset · C — widok · H — interfejs · scroll — kamera</div>
     <button id="graphics-settings-toggle" type="button" aria-expanded="false" aria-controls="graphics-settings">Ustawienia</button>
-    <section id="graphics-settings" aria-label="Ustawienia grafiki">
-      <label for="graphics-quality">Jakość grafiki</label>
-      <select id="graphics-quality">
-        <option value="low">Niska — płynniejsza</option>
-        <option value="medium">Średnia — zalecana</option>
-        <option value="high">Wysoka — więcej detali</option>
-      </select>
-      <label class="graphics-checkbox" for="graphics-shadows">
-        <input id="graphics-shadows" type="checkbox" />
-        Cienie w czasie rzeczywistym
-      </label>
-      <label for="render-distance">Zasięg renderowania i mgły <output id="render-distance-value"></output></label>
-      <input id="render-distance" type="range" min="600" max="4000" step="100" />
-      <label for="time-of-day">Pora dnia <output id="time-of-day-value"></output></label>
-      <input id="time-of-day" type="range" min="0" max="23.75" step="0.25" />
-      <label class="graphics-checkbox" for="time-flow">
-        <input id="time-flow" type="checkbox" />
-        Upływ czasu (doba ≈ 24 min)
-      </label>
-      <label for="weather">Pogoda</label>
-      <select id="weather">
-        <option value="clear">Bezchmurnie</option>
-        <option value="cloudy">Pochmurno</option>
-        <option value="rain">Deszcz</option>
-        <option value="fog">Mgła</option>
-      </select>
-      <p>Preset reguluje rozdzielczość, gęstość drzew i jakość cieni. Ustawienia są zapamiętywane.</p>
-      <button id="start-position-toggle" type="button">Wybierz punkt startowy</button>
-      <button id="osm-editor-toggle" type="button">Edytuj pliki OSM</button>
+    <section id="graphics-settings" aria-label="Ustawienia">
+      <nav class="settings-tabs" role="tablist"></nav>
+      <div class="settings-body"></div>
+      <div class="settings-footer">
+        <button id="settings-reset" type="button">Przywróć domyślne</button>
+        <button id="start-position-toggle" type="button">Wybierz punkt startowy</button>
+        <button id="osm-editor-toggle" type="button">Edytuj pliki OSM</button>
+      </div>
     </section>
     <div id="hud">
       <div class="speedometer">
@@ -66,7 +45,15 @@ export function createHud(app) {
   const gearElement = document.querySelector("#gear");
   const fpsElement = document.querySelector("#fps");
   const speedLimitElement = document.querySelector("#speed-limit");
+  const speedUnitElement = document.querySelector("#speed-unit");
   let speedLimit = null;
+  let speedLimitAllowed = true;
+  let units = "kmh";
+  const MPH = 1 / 1.609344;
+  const showSpeedLimit = () => {
+    speedLimitElement.hidden = speedLimit === null || !speedLimitAllowed;
+    if (speedLimit !== null) speedLimitElement.textContent = String(units === "mph" ? Math.round(speedLimit * MPH / 5) * 5 : speedLimit);
+  };
   settingsToggle.addEventListener("click", () => {
     const expanded = settingsPanel.classList.toggle("open");
     settingsToggle.setAttribute("aria-expanded", String(expanded));
@@ -74,72 +61,144 @@ export function createHud(app) {
 
   return {
     update({ speedKmh, gear }) {
-      speedElement.textContent = Math.round(speedKmh);
+      speedElement.textContent = Math.round(units === "mph" ? speedKmh * MPH : speedKmh);
       gearElement.textContent = gear;
       const speedPercent = Math.min(Math.max(speedKmh / 120, 0), 1) * 270;
       hudElement.style.setProperty("--speed-angle", `${speedPercent}deg`);
-      hudElement.classList.toggle("overspeed", speedLimit !== null && speedKmh > speedLimit + 3);
+      hudElement.classList.toggle("overspeed", speedLimitAllowed && speedLimit !== null && speedKmh > speedLimit + 3);
     },
     setFps(fps) {
       fpsElement.textContent = `${fps} FPS`;
     },
     setSpeedLimit(limit) {
       speedLimit = Number.isFinite(limit) && limit > 0 ? limit : null;
-      speedLimitElement.hidden = speedLimit === null;
-      if (speedLimit !== null) speedLimitElement.textContent = String(speedLimit);
+      showSpeedLimit();
     },
     setLocation({ name, context }) {
       if (locationName.textContent !== name) locationName.textContent = name;
       if (locationContext.textContent !== context) locationContext.textContent = context;
     },
-    bindRenderDistance({ min, max, value, onChange }) {
-      const slider = document.querySelector("#render-distance");
-      const output = document.querySelector("#render-distance-value");
-      slider.min = String(min);
-      slider.max = String(max);
-      slider.value = String(value);
-      slider.addEventListener("input", () => {
-        const distance = Number(slider.value);
-        output.textContent = `${(distance / 1000).toFixed(1).replace(".", ",")} km`;
-        onChange(distance);
-      });
-      slider.dispatchEvent(new Event("input"));
+    setUnits(nextUnits) {
+      units = nextUnits === "mph" ? "mph" : "kmh";
+      speedUnitElement.textContent = units === "mph" ? "MPH" : "KM/H";
+      showSpeedLimit();
     },
-    bindEnvironment({ hours, timeFlow, weather, onTimeChange, onTimeFlowChange, onWeatherChange }) {
-      const slider = document.querySelector("#time-of-day");
-      const output = document.querySelector("#time-of-day-value");
-      const flow = document.querySelector("#time-flow");
-      const weatherSelect = document.querySelector("#weather");
-      const show = (value) => {
-        const minutes = Math.floor(value * 60) % (24 * 60);
-        output.textContent = `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
-      };
-      slider.value = String(hours);
-      show(hours);
-      flow.checked = timeFlow;
-      weatherSelect.value = weather;
-      slider.addEventListener("input", () => {
-        show(Number(slider.value));
-        onTimeChange(Number(slider.value));
+    /** Builds the settings panel from the store's schema and keeps it in sync with the store. */
+    bindSettings(store) {
+      const tabs = settingsPanel.querySelector(".settings-tabs");
+      const body = settingsPanel.querySelector(".settings-body");
+      const controls = new Map();
+      const pages = [];
+
+      function show(key, value) {
+        const control = controls.get(key);
+        if (!control) return;
+        const { item, input, output } = control;
+        if (item.type === "checkbox") input.checked = value;
+        // Leave a slider alone while it is being dragged (the time slider moves on its own).
+        else if (item.type !== "range" || document.activeElement !== input) input.value = String(value);
+        if (output) output.textContent = item.format ? item.format(value) : String(value);
+      }
+
+      function selectPage(index) {
+        pages.forEach(({ tab, page }, pageIndex) => {
+          const selected = pageIndex === index;
+          tab.setAttribute("aria-selected", String(selected));
+          tab.tabIndex = selected ? 0 : -1;
+          page.hidden = !selected;
+        });
+      }
+
+      store.schema.forEach((section, sectionIndex) => {
+        const tab = document.createElement("button");
+        tab.type = "button";
+        tab.setAttribute("role", "tab");
+        tab.textContent = section.title;
+        tab.id = `settings-tab-${section.id}`;
+        tab.setAttribute("aria-controls", `settings-page-${section.id}`);
+        tab.addEventListener("click", () => selectPage(sectionIndex));
+        tabs.append(tab);
+        const page = document.createElement("div");
+        page.className = "settings-page";
+        page.id = `settings-page-${section.id}`;
+        page.setAttribute("role", "tabpanel");
+        page.setAttribute("aria-labelledby", tab.id);
+        body.append(page);
+        pages.push({ tab, page });
+
+        for (const item of section.items) {
+          if (item.heading) {
+            const heading = document.createElement("h3");
+            heading.textContent = item.heading;
+            page.append(heading);
+            continue;
+          }
+          const id = `setting-${item.key}`;
+          const row = document.createElement("div");
+          row.className = `setting setting-${item.type}`;
+          const label = document.createElement("label");
+          label.htmlFor = id;
+          const name = document.createElement("span");
+          name.textContent = item.label;
+          if (item.preset) {
+            name.classList.add("setting-preset");
+            name.title = "Ustawiane przez preset jakości";
+          }
+          let input;
+          let output = null;
+          if (item.type === "select") {
+            input = document.createElement("select");
+            for (const [value, text] of item.options) input.append(new Option(text, String(value)));
+            label.append(name);
+            row.append(label, input);
+          } else if (item.type === "checkbox") {
+            input = document.createElement("input");
+            input.type = "checkbox";
+            label.append(input, name);
+            row.append(label);
+          } else {
+            input = document.createElement("input");
+            input.type = "range";
+            input.min = String(item.min);
+            input.max = String(item.max);
+            input.step = String(item.step);
+            output = document.createElement("output");
+            output.htmlFor = id;
+            label.append(name, output);
+            row.append(label, input);
+          }
+          input.id = id;
+          if (item.hint) {
+            const hint = document.createElement("p");
+            hint.textContent = item.hint;
+            row.append(hint);
+          }
+          page.append(row);
+          const read = () => (item.type === "checkbox" ? input.checked : input.value);
+          input.addEventListener(item.type === "range" ? "input" : "change", () => store.set(item.key, read()));
+          controls.set(item.key, { item, input, output });
+          show(item.key, store.get(item.key));
+        }
       });
-      flow.addEventListener("change", () => onTimeFlowChange(flow.checked));
-      weatherSelect.addEventListener("change", () => onWeatherChange(weatherSelect.value));
-      return {
-        // Called while time flows; skipped while the user drags the slider.
-        setHours(value) {
-          if (document.activeElement === slider) return;
-          slider.value = String(Math.round(value * 4) / 4);
-          show(value);
-        },
-      };
+
+      selectPage(0);
+      store.onChange((key, value) => show(key, value));
+      settingsPanel.querySelector("#settings-reset").addEventListener("click", () => {
+        if (confirm("Przywrócić wszystkie ustawienia do domyślnych?")) store.reset();
+      });
     },
-    bindGraphicsSettings({ quality, shadows, onQualityChange, onShadowsChange }) {
-      const qualitySelect = document.querySelector("#graphics-quality");
-      const shadowsToggle = document.querySelector("#graphics-shadows");
-      qualitySelect.value = quality;
-      shadowsToggle.checked = shadows;
-      qualitySelect.addEventListener("change", () => onQualityChange(qualitySelect.value));
-      shadowsToggle.addEventListener("change", () => onShadowsChange(shadowsToggle.checked));
+    /** Shows or hides HUD parts; `scale` resizes them. */
+    setLayout({ hud = true, speedometer = true, speedLimit = true, fps = true, minimap = true, location = true, controls = true, scale = 1 }) {
+      document.body.classList.toggle("hud-hidden", !hud);
+      hudElement.hidden = !speedometer && !fps;
+      hudElement.querySelector(".speedometer").hidden = !speedometer;
+      hudElement.querySelector(".hud-fps").hidden = !fps;
+      speedLimitAllowed = speedLimit;
+      showSpeedLimit();
+      document.querySelector("#minimap").hidden = !minimap;
+      document.querySelector("#location").hidden = !location;
+      document.querySelector("#status").hidden = !controls;
+      document.documentElement.style.setProperty("--ui-scale", String(scale));
     },
   };
 }

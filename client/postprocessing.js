@@ -18,6 +18,24 @@ export function createPostprocessing({ renderer, scene, camera }) {
   const renderPass = new RenderPass(scene, camera);
   const aoPass = new GTAOPass(scene, camera, size.x, size.y);
   aoPass.output = GTAOPass.OUTPUT.Default;
+  // GTAO renders depth/normals with one opaque override material, so transparent and
+  // alpha-tested meshes (car contact shadow, lamp light pools, tree impostor cards, fence
+  // mesh) would turn into solid rectangles and leave square AO halos. Hide them for that
+  // pass, next to the points/lines GTAOPass already hides.
+  aoPass._overrideVisibility = function overrideVisibility() {
+    const cache = this._visibilityCache;
+    this.scene.traverse((object) => {
+      if (!object.visible) return;
+      const material = object.material;
+      const seeThrough = Array.isArray(material)
+        ? material.some((entry) => entry.transparent || entry.alphaTest > 0)
+        : material && (material.transparent || material.alphaTest > 0);
+      if (object.isPoints || object.isLine || object.isLine2 || seeThrough) {
+        object.visible = false;
+        cache.push(object);
+      }
+    });
+  };
   aoPass.blendIntensity = 0.85;
   aoPass.updateGtaoMaterial({ radius: 0.6, distanceExponent: 1.4, thickness: 1.2, scale: 1, samples: 12, distanceFallOff: 1 });
   aoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
@@ -25,6 +43,12 @@ export function createPostprocessing({ renderer, scene, camera }) {
   const outputPass = new OutputPass();
   const smaaPass = new SMAAPass();
   for (const pass of [renderPass, aoPass, bloomPass, outputPass, smaaPass]) composer.addPass(pass);
+  let bloomScale = 1;
+  let night = 0;
+  const applyBloom = () => {
+    bloomPass.strength = (0.3 + night * 0.2) * bloomScale;
+    bloomPass.threshold = 1.0 - night * 0.15;
+  };
 
   function resize() {
     composer.setPixelRatio(renderer.getPixelRatio());
@@ -33,20 +57,27 @@ export function createPostprocessing({ renderer, scene, camera }) {
 
   return {
     composer,
-    /** `{ ao, bloom, aoSamples }` from the quality preset. */
-    setQuality({ ao = true, bloom = true, aoSamples = 12 } = {}) {
-      aoPass.enabled = ao;
-      bloomPass.enabled = bloom;
-      if (ao) aoPass.updateGtaoMaterial({ samples: aoSamples });
+    /** `{ ao, bloom, aoSamples, bloomStrength, antialiasing }`; omitted fields stay as they are. */
+    setQuality({ ao, bloom, aoSamples, bloomStrength, antialiasing } = {}) {
+      if (ao !== undefined) aoPass.enabled = ao;
+      if (bloom !== undefined) bloomPass.enabled = bloom;
+      if (aoSamples !== undefined) aoPass.updateGtaoMaterial({ samples: aoSamples });
+      if (bloomStrength !== undefined) {
+        bloomScale = bloomStrength;
+        applyBloom();
+      }
+      // The last enabled pass renders to the screen, so SMAA can simply be switched off.
+      if (antialiasing !== undefined) smaaPass.enabled = antialiasing;
     },
     setCamera(nextCamera) {
       renderPass.camera = nextCamera;
       aoPass.camera = nextCamera;
     },
     /** Bloom is stronger at night, when lamps and headlights carry the image. */
-    setNight(night) {
-      bloomPass.strength = 0.3 + night * 0.2;
-      bloomPass.threshold = 1.0 - night * 0.15;
+    setNight(value) {
+      if (value === night) return;
+      night = value;
+      applyBloom();
     },
     resize,
     render(dt) {

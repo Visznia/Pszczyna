@@ -33,6 +33,22 @@ export class Car {
     this.config = config;
     this.keys = new Set();
     this.steeringAngle = 0;
+    /**
+     * Player-adjustable driving options (settings panel). Multipliers scale the values from
+     * game.json; `speedLimit` is km/h (0 = off); `handbrakeSlide` 0…1 is how much rear grip
+     * the handbrake takes away; `stability` turns on the ESP-style assist.
+     */
+    this.assists = {
+      power: 1,
+      grip: 1,
+      brakes: 1,
+      steering: 1,
+      steeringReturn: 1,
+      handbrakeSlide: 1 - (config.handbrakeRearGrip ?? 0.3),
+      stability: false,
+      speedLimit: 0,
+      bodyMotion: 1,
+    };
     this.resetPosition = new THREE.Vector3(spawn.x, 1, spawn.z);
     this.resetHeading = spawn.heading ?? 0;
     this.position = new THREE.Vector3();
@@ -117,14 +133,17 @@ export class Car {
     this.vehicleModel.rotation.y = Math.PI;
     this.vehicleModel.position.y = -0.04;
     this.vehicleModel.add(gltf.scene);
+    // Visual-only body roll and pitch; the physics body stays level.
+    this.tilt = new THREE.Group();
+    this.tilt.add(this.vehicleModel);
     gltf.scene.traverse((child) => {
       if (child.isMesh) {
         child.castShadow = true;
         child.receiveShadow = true;
       }
     });
-    this.object.add(this.vehicleModel);
-    this.steeringNodes = ["steer-fl", "steer-fr"]
+    this.object.add(this.tilt);
+    this.steeringNodes = ["steer-fr", "steer-fl"]
       .map((name) => gltf.scene.getObjectByName(name))
       .filter(Boolean);
     this.wheels = ["wheel-fl", "wheel-fr", "wheel-rl", "wheel-rr"]
@@ -136,8 +155,10 @@ export class Car {
     const collider = this.config.collider ?? {};
     const desc = RAPIER.RigidBodyDesc.dynamic()
       .setTranslation(this.resetPosition.x, this.resetPosition.y, this.resetPosition.z)
-      .setLinearDamping(this.config.linearDamping ?? 1.25)
-      .setAngularDamping(this.config.angularDamping ?? 3.5)
+      // Drag and rolling resistance are modelled in update(); no extra damping by default.
+      .setLinearDamping(this.config.linearDamping ?? 0)
+      // Yaw is integrated by the tyre model; Rapier's damping would fight it.
+      .setAngularDamping(this.config.angularDamping ?? 0)
       .setRotation({ x: 0, y: Math.sin(this.resetHeading / 2), z: 0, w: Math.cos(this.resetHeading / 2) })
       .setGravityScale(this.config.gravityScale ?? 1.8)
       .setCcdEnabled(true)
@@ -162,7 +183,7 @@ export class Car {
       (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName));
     addEventListener("keydown", (event) => {
       if (isTypingTarget(event.target)) return;
-      if (["KeyW", "KeyA", "KeyS", "KeyD", "KeyR", "Space"].includes(event.code)) {
+      if (["KeyW", "KeyA", "KeyS", "KeyD", "KeyR", "Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.code)) {
         event.preventDefault();
       }
       this.keys.add(event.code);
@@ -178,6 +199,10 @@ export class Car {
 
   reset() {
     this.steeringAngle = 0;
+    this.throttle = 0;
+    this.brake = 0;
+    this.bodyRoll = 0;
+    this.bodyPitch = 0;
     this.body.setTranslation({ x: this.resetPosition.x, y: 1, z: this.resetPosition.z }, true);
     this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
@@ -186,6 +211,8 @@ export class Car {
       true
     );
     this.keys.clear();
+    // Teleports must not be interpolated from the old position.
+    this.savePreviousState();
   }
 
   setSpawn(spawn) {
@@ -197,117 +224,221 @@ export class Car {
     this.reset();
   }
 
+  /**
+   * One fixed physics step of the driving model.
+   *
+   * Longitudinal: engine with limited power (force falls off as P / v) and a traction limit,
+   * brakes, aerodynamic drag (∝ v²), rolling resistance and engine braking. Throttle and
+   * brake ramp in and out instead of switching instantly.
+   *
+   * Lateral: a bicycle model with tyre slip angles. Each axle produces a cornering force
+   * (−Cα·α, capped by μ·load on that axle); together they accelerate the car sideways and
+   * turn it through the yaw moment and inertia, so the car settles into a turn, can under-
+   * or oversteer, and slides with the handbrake (rear grip drops). Below a few m/s slip angles
+   * are ill-defined, so the model blends into kinematic steering (v·tanδ / wheelbase).
+   */
   update(dt) {
-    // Rapier retains accumulated forces between steps; apply only this frame's forces.
+    // Rapier retains accumulated forces between steps; apply only this step's forces.
     this.body.resetForces(true);
+    const config = this.config;
+    const mass = config.mass ?? 1250;
+    const gravity = 9.81;
+    const wheelbase = config.wheelbase ?? 2.7;
+    const front = wheelbase * (config.frontAxleShare ?? 0.48); // CoM → front axle
+    const rear = wheelbase - front; // CoM → rear axle
+    const assists = this.assists;
+    const grip = (config.tireFriction ?? 1) * assists.grip;
 
-    const forward = this.keys.has("KeyW");
-    const backward = this.keys.has("KeyS");
-    const left = this.keys.has("KeyA");
-    const right = this.keys.has("KeyD");
+    const forwardKey = this.keys.has("KeyW") || this.keys.has("ArrowUp");
+    const backwardKey = this.keys.has("KeyS") || this.keys.has("ArrowDown");
+    const left = this.keys.has("KeyA") || this.keys.has("ArrowLeft");
+    const right = this.keys.has("KeyD") || this.keys.has("ArrowRight");
     const handbrake = this.keys.has("Space");
 
     const velocity = this.body.linvel();
-    const horizontalSpeed = Math.hypot(velocity.x, velocity.z);
-    const quaternion = this.body.rotation();
-    const rotation = new THREE.Quaternion(quaternion.x, quaternion.y, quaternion.z, quaternion.w);
-    const forwardVector = new THREE.Vector3(0, 0, -1).applyQuaternion(rotation);
+    const rotation = this.body.rotation();
+    const quaternion = new THREE.Quaternion(rotation.x, rotation.y, rotation.z, rotation.w);
+    const forwardVector = new THREE.Vector3(0, 0, -1).applyQuaternion(quaternion);
     forwardVector.y = 0;
     forwardVector.normalize();
+    const leftVector = new THREE.Vector3(forwardVector.z, 0, -forwardVector.x);
+    // Vehicle frame: x forward, y left, yaw rate positive to the left (counter-clockwise).
+    const vx = velocity.x * forwardVector.x + velocity.z * forwardVector.z;
+    const vy = velocity.x * leftVector.x + velocity.z * leftVector.z;
+    let yawRate = this.body.angvel().y;
+    const speed = Math.abs(vx);
 
-    const rightVector = new THREE.Vector3(1, 0, 0).applyQuaternion(rotation).normalize();
-    const longitudinalSpeed = velocity.x * forwardVector.x + velocity.z * forwardVector.z;
-    const lateralSpeed = velocity.x * rightVector.x + velocity.z * rightVector.z;
+    // --- pedals ------------------------------------------------------------------------
+    // W drives forward or brakes while rolling backwards; S brakes or reverses.
+    const braking = (forwardKey && vx < -0.5) || (backwardKey && vx > 0.5);
+    const wantsThrottle = !braking && (forwardKey || backwardKey);
+    const ramp = (value, target, rise, fall) => {
+      const rate = target > value ? rise : fall;
+      return value + THREE.MathUtils.clamp(target - value, -rate * dt, rate * dt);
+    };
+    this.throttle = ramp(this.throttle ?? 0, wantsThrottle ? 1 : 0, config.throttleRise ?? 2.5, config.throttleFall ?? 5);
+    this.brake = ramp(this.brake ?? 0, braking ? 1 : 0, config.brakeRise ?? 4, config.brakeFall ?? 8);
+    const reversing = backwardKey && !braking;
 
-    const wantsBrake = (backward && longitudinalSpeed > 0.25) ||
-      (forward && longitudinalSpeed < -0.25);
-    const wantsDriveForward = forward && longitudinalSpeed >= -0.25;
-    const wantsReverse = backward && longitudinalSpeed <= 0.25;
-
-    if (wantsBrake) {
-      const direction = Math.sign(longitudinalSpeed);
-      const brakeForce = this.config.brakeForce ?? 4300;
-      this.body.addForce({
-        x: -forwardVector.x * direction * brakeForce,
-        y: 0,
-        z: -forwardVector.z * direction * brakeForce,
-      }, true);
-    } else if (wantsDriveForward && longitudinalSpeed < (this.config.forwardSpeedLimit ?? 22)) {
-      const force = this.config.forwardForce ?? 3500;
-      this.body.addForce({
-        x: forwardVector.x * force,
-        y: 0,
-        z: forwardVector.z * force,
-      }, true);
-    } else if (wantsReverse && longitudinalSpeed > -(this.config.reverseSpeedLimit ?? 5.5)) {
-      const force = this.config.reverseForce ?? 1800;
-      this.body.addForce({
-        x: -forwardVector.x * force,
-        y: 0,
-        z: -forwardVector.z * force,
-      }, true);
+    // --- longitudinal forces --------------------------------------------------------------
+    let drive = 0;
+    if (this.throttle > 0) {
+      if (reversing) {
+        const reverseLimit = config.reverseSpeedLimit ?? 5.5;
+        drive = -this.throttle * (config.reverseForce ?? 3500) * THREE.MathUtils.clamp(reverseLimit + vx, 0, 1);
+      } else {
+        const maxSpeed = assists.speedLimit > 0
+          ? Math.min(config.maxSpeed ?? 38, assists.speedLimit / 3.6)
+          : (config.maxSpeed ?? 38);
+        const engineForce = assists.power *
+          Math.min(config.maxDriveForce ?? 7000, (config.enginePower ?? 72000) / Math.max(vx, 0.5));
+        drive = this.throttle * engineForce * THREE.MathUtils.clamp((maxSpeed - vx) / 2, 0, 1);
+      }
     }
+    // Traction control (part of the stability assist): less power while the car slides.
+    if (assists.stability && drive > 0 && Math.abs(Math.atan2(vy, Math.max(vx, 0.5))) > 0.12) drive *= 0.5;
+    const direction = Math.sign(vx);
+    const rolling = Math.min(1, speed / 0.5);
+    let resist = -direction * (
+      (config.dragCoefficient ?? 0.42) * vx * vx +
+      (config.rollingResistance ?? 0.013) * mass * gravity * rolling +
+      (this.throttle < 0.05 ? (config.engineBraking ?? 450) * rolling : 0)
+    );
+    let brakeForce = -direction * this.brake * (config.brakeForce ?? 9500) * assists.brakes;
+    if (handbrake) brakeForce -= direction * (config.handbrakeForce ?? 4500) * rolling;
+    // Brakes and resistance only slow the car down, they never push it backwards.
+    const stopping = brakeForce + resist;
+    if (Math.abs(stopping) * dt / mass > speed) {
+      const scale = (speed * mass / dt) / Math.abs(stopping);
+      brakeForce *= scale;
+      resist *= scale;
+    }
+    const tractionLimit = grip * mass * gravity;
+    const longitudinal = THREE.MathUtils.clamp(drive + brakeForce, -tractionLimit, tractionLimit) + resist;
 
+    // --- steering ------------------------------------------------------------------------
     const steeringInput = (left ? 1 : 0) - (right ? 1 : 0);
-    const speed = Math.abs(longitudinalSpeed);
-    const maxSteeringAngle = (this.config.maxSteeringAngle ?? 0.58) /
-      (1 + (speed * speed) / (this.config.steeringSpeedFalloff ?? 300));
+    const maxSteeringAngle = (config.maxSteeringAngle ?? 0.58) /
+      (1 + (speed * speed) / (config.steeringSpeedFalloff ?? 300));
     const targetSteeringAngle = steeringInput * maxSteeringAngle;
-    const maxSteeringChange = (this.config.steeringRate ?? 2.6) * dt;
+    // Self-centring is quicker than turning in, as with a real steering rack.
+    const steeringRate = steeringInput === 0 || Math.sign(targetSteeringAngle - this.steeringAngle) !== Math.sign(this.steeringAngle)
+      ? (config.steeringReturnRate ?? 4.5) * assists.steeringReturn
+      : (config.steeringRate ?? 2.6) * assists.steering;
     this.steeringAngle += THREE.MathUtils.clamp(
       targetSteeringAngle - this.steeringAngle,
-      -maxSteeringChange,
-      maxSteeringChange
+      -steeringRate * dt,
+      steeringRate * dt
     );
+    const steer = this.steeringAngle;
 
-    const wheelbase = this.config.wheelbase ?? 2.7;
-    const yawRateLimit = Math.min(
-      this.config.maxYawRate ?? 1.2,
-      (this.config.maxLateralAcceleration ?? 6) / Math.max(speed, 1)
+    // --- lateral: kinematic (slow) ↔ tyre model (fast) ------------------------------------
+    const kinematicYaw = THREE.MathUtils.clamp(
+      (vx * Math.tan(steer)) / wheelbase,
+      -(grip * gravity) / Math.max(speed, 1),
+      (grip * gravity) / Math.max(speed, 1)
     );
-    const yawRate = THREE.MathUtils.clamp(
-      (longitudinalSpeed * Math.tan(this.steeringAngle)) / wheelbase,
-      -yawRateLimit,
-      yawRateLimit
+    const kinematicLateral = THREE.MathUtils.clamp(-vy * mass * (config.lowSpeedGrip ?? 8), -tractionLimit, tractionLimit);
+
+    const frontLoad = (mass * gravity * rear) / wheelbase;
+    const rearLoad = (mass * gravity * front) / wheelbase;
+    const slide = THREE.MathUtils.clamp(assists.handbrakeSlide, 0, 0.95);
+    const rearGripScale = handbrake ? 1 - slide : 1;
+    const frontStiffness = config.corneringStiffnessFront ?? 70000;
+    const rearStiffness = (config.corneringStiffnessRear ?? 80000) * (handbrake ? 1 - slide * 0.7 : 1);
+    const travel = Math.max(speed, 0.5);
+    const slipFront = Math.atan2(vy + front * yawRate, travel) - steer * direction;
+    const slipRear = Math.atan2(vy - rear * yawRate, travel);
+    const forceFront = THREE.MathUtils.clamp(-frontStiffness * slipFront, -grip * frontLoad, grip * frontLoad);
+    const forceRear = THREE.MathUtils.clamp(
+      -rearStiffness * slipRear,
+      -grip * rearLoad * rearGripScale,
+      grip * rearLoad * rearGripScale
     );
+    const dynamicLateral = forceFront * Math.cos(steer) + forceRear;
+    const yawInertia = config.yawInertia ?? mass * front * rear;
+    // Integrated in a few sub-steps: the yaw ODE is stiff at high cornering stiffness.
+    let dynamicYaw = yawRate;
+    const subSteps = 4;
+    for (let index = 0; index < subSteps; index++) {
+      const slipF = Math.atan2(vy + front * dynamicYaw, travel) - steer * direction;
+      const slipR = Math.atan2(vy - rear * dynamicYaw, travel);
+      const fF = THREE.MathUtils.clamp(-frontStiffness * slipF, -grip * frontLoad, grip * frontLoad);
+      const fR = THREE.MathUtils.clamp(-rearStiffness * slipR, -grip * rearLoad * rearGripScale, grip * rearLoad * rearGripScale);
+      dynamicYaw += ((front * fF * Math.cos(steer) - rear * fR) / yawInertia) * (dt / subSteps);
+    }
+
+    // Stability assist: when the car rotates faster than the steering asks for (oversteer),
+    // brake that rotation back towards the kinematic yaw rate. The handbrake overrides it.
+    if (assists.stability && !handbrake && Math.abs(dynamicYaw) > Math.abs(kinematicYaw) + 0.05) {
+      dynamicYaw = THREE.MathUtils.lerp(dynamicYaw, kinematicYaw, 1 - Math.exp(-dt * 8));
+    }
+
+    // Reversing and crawling use the kinematic model; the tyre model takes over from ~3–6 m/s.
+    const blend = vx > 0 ? THREE.MathUtils.smoothstep(vx, 3, 6) : 0;
+    yawRate = THREE.MathUtils.lerp(kinematicYaw, dynamicYaw, blend);
+    const lateral = THREE.MathUtils.lerp(kinematicLateral, dynamicLateral, blend);
+    // The steered front tyre's force also points backwards (−F·sinδ): cornering costs speed.
+    const corneringDrag = -forceFront * Math.sin(steer) * blend;
     this.body.setAngvel({ x: 0, y: yawRate, z: 0 }, true);
 
-    const lateralGripResponse = handbrake
-      ? (this.config.lateralGripResponse ?? 2.5) * 0.25
-      : (this.config.lateralGripResponse ?? 2.5);
-    const maxLateralForce = (this.config.tireFriction ?? 0.9) *
-      (this.config.mass ?? 1250) * 9.81;
-    const lateralForce = THREE.MathUtils.clamp(
-      -lateralSpeed * (this.config.mass ?? 1250) * lateralGripResponse,
-      -maxLateralForce,
-      maxLateralForce
-    );
     this.body.addForce({
-      x: rightVector.x * lateralForce,
+      x: forwardVector.x * (longitudinal + corneringDrag) + leftVector.x * lateral,
       y: 0,
-      z: rightVector.z * lateralForce,
+      z: forwardVector.z * (longitudinal + corneringDrag) + leftVector.z * lateral,
     }, true);
 
-    this.body.setLinearDamping(handbrake
-      ? (this.config.handbrakeDamping ?? 0.4)
-      : (!forward && !backward ? (this.config.coastingDamping ?? 0.08) : (this.config.linearDamping ?? 0.08)));
+    // --- body motion for the visuals (roll in turns, pitch under throttle/brakes) ----------
+    const lateralAcceleration = THREE.MathUtils.clamp(vx * yawRate, -12, 12);
+    const longitudinalAcceleration = THREE.MathUtils.clamp(longitudinal / mass, -12, 12);
+    const settle = 1 - Math.exp(-dt * 7);
+    this.bodyRoll = (this.bodyRoll ?? 0) +
+      (-lateralAcceleration * (config.bodyRoll ?? 0.006) * assists.bodyMotion - (this.bodyRoll ?? 0)) * settle;
+    this.bodyPitch = (this.bodyPitch ?? 0) +
+      (longitudinalAcceleration * (config.bodyPitch ?? 0.005) * assists.bodyMotion - (this.bodyPitch ?? 0)) * settle;
+    this.slipAngle = blend > 0 ? Math.atan2(vy, travel) : 0;
 
-    for (const wheel of this.wheels) {
-      wheel.rotation.x -= horizontalSpeed * dt * 2.6;
+    const horizontalSpeed = Math.hypot(velocity.x, velocity.z);
+    for (const wheel of this.wheels ?? []) {
+      wheel.rotation.x -= Math.sign(vx || 1) * horizontalSpeed * dt * 2.6;
     }
-    for (const steeringNode of this.steeringNodes) {
-      steeringNode.rotation.y = -this.steeringAngle;
+    for (const steeringNode of this.steeringNodes ?? []) {
+      steeringNode.rotation.y = this.steeringAngle;
     }
   }
 
-  sync() {
+  /** Remembers the body state before a physics step, for interpolation in `sync`. */
+  savePreviousState() {
     const position = this.body.translation();
     const rotation = this.body.rotation();
-    this.object.position.set(position.x, position.y - 0.55, position.z);
-    this.object.quaternion.set(rotation.x, rotation.y, rotation.z, rotation.w);
-    this.position.set(position.x, position.y, position.z);
+    this.previousPosition ??= new THREE.Vector3();
+    this.previousRotation ??= new THREE.Quaternion();
+    this.previousPosition.set(position.x, position.y, position.z);
+    this.previousRotation.set(rotation.x, rotation.y, rotation.z, rotation.w);
+  }
 
-    if (position.y < -20) this.reset();
+  /**
+   * Places the visible car between the last two physics states. Physics runs at a fixed
+   * 60 Hz while frames come at the display rate, so without this the car would advance by
+   * 0, 1 or 2 steps per frame and visibly judder (as would its shadow and the camera).
+   * `alpha` is the fraction of a step left in the accumulator (0..1).
+   */
+  sync(alpha = 1) {
+    const position = this.body.translation();
+    const rotation = this.body.rotation();
+    if (position.y < -20) {
+      this.reset();
+      return;
+    }
+    this.currentPosition ??= new THREE.Vector3();
+    this.currentRotation ??= new THREE.Quaternion();
+    this.currentPosition.set(position.x, position.y, position.z);
+    this.currentRotation.set(rotation.x, rotation.y, rotation.z, rotation.w);
+    if (!this.previousPosition) this.savePreviousState();
+    this.position.lerpVectors(this.previousPosition, this.currentPosition, alpha);
+    this.object.quaternion.slerpQuaternions(this.previousRotation, this.currentRotation, alpha);
+    this.object.position.set(this.position.x, this.position.y - 0.55, this.position.z);
+    this.tilt?.rotation.set(this.bodyPitch ?? 0, 0, this.bodyRoll ?? 0);
   }
 
   getTelemetry() {

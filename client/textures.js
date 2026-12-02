@@ -206,6 +206,69 @@ function roofTiles() {
   return textureSet(data, 4, 0.5);
 }
 
+/**
+ * Lawn, one tile = 4 m (area UVs are metres, repeat 0.25): dense short blades in several
+ * greens, dry straw, clover clumps and bits of soil. Albedo carries the real green; OSM land
+ * use only tints it slightly.
+ */
+function lawn() {
+  const size = SIZE;
+  const blades = new Float32Array(size * size);
+  const bladeTone = new Float32Array(size * size);
+  // Short, mostly upright strokes; written into a height field and a per-blade tone.
+  for (let blade = 0; blade < 26000; blade++) {
+    let x = hash(blade, 1, 51) * size;
+    let y = hash(blade, 2, 51) * size;
+    const angle = -Math.PI / 2 + (hash(blade, 3, 51) - 0.5) * 1.6;
+    const length = 4 + hash(blade, 4, 51) * 9;
+    const tone = hash(blade, 5, 51);
+    for (let step = 0; step < length; step++) {
+      const px = ((Math.round(x) % size) + size) % size;
+      const py = ((Math.round(y) % size) + size) % size;
+      const index = py * size + px;
+      const h = 0.35 + (step / length) * 0.65;
+      if (h > blades[index]) {
+        blades[index] = h;
+        bladeTone[index] = tone;
+      }
+      x += Math.cos(angle);
+      y += Math.sin(angle);
+    }
+  }
+  const data = generate((u, v) => {
+    const index = Math.floor(v * size) * size + Math.floor(u * size);
+    const blade = blades[index];
+    const tone = bladeTone[index];
+    const clover = smoothstepJs(0.62, 0.72, fbm(u, v, 8, 3, 61));
+    const dry = smoothstepJs(0.55, 0.8, fbm(u, v, 4, 3, 67));
+    const soil = blade === 0 && hash(Math.floor(u * size), Math.floor(v * size), 71) > 0.55;
+    // Base colour between deep and fresh green, a few straw-coloured dry blades.
+    let r = 0.2 + tone * 0.14;
+    let g = 0.36 + tone * 0.2;
+    let b = 0.1 + tone * 0.06;
+    if (tone > 0.93 || (dry > 0.5 && tone > 0.7)) {
+      r = 0.55; g = 0.5; b = 0.26;
+    }
+    r = r * (1 - clover * 0.25);
+    g = g * (1 + clover * 0.08);
+    const shade = blade === 0 ? 0.55 : 0.62 + blade * 0.38;
+    if (soil) return { r: 0.3, g: 0.25, b: 0.16, roughness: 1, height: 0 };
+    return { r: r * shade, g: g * shade, b: b * shade, roughness: 0.82 + (1 - blade) * 0.15, height: blade * 0.8 + clover * 0.2 };
+  });
+  // Brighten towards a neutral-ish mid tone so material tints stay subtle (sRGB albedo).
+  for (let index = 0; index < data.albedo.length; index += 4) {
+    for (let channel = 0; channel < 3; channel++) {
+      data.albedo[index + channel] = Math.min(255, Math.pow(data.albedo[index + channel] / 255, 0.62) * 255);
+    }
+  }
+  return textureSet(data, 2.4, 0.25);
+}
+
+function smoothstepJs(edge0, edge1, x) {
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
 /** Chain-link fence: alpha-tested diamond mesh, one tile = 1 m. */
 function chainLink() {
   const data = generate((u, v) => {
@@ -223,7 +286,11 @@ export function createTextureLibrary() {
   const pavers = paving();
   const facade = plaster();
   const roof = roofTiles();
+  const grass = lawn();
   return {
+    lawn: grass.map,
+    lawnNormal: grass.normalMap,
+    lawnRough: grass.roughnessMap,
     road: road.map,
     roadNormal: road.normalMap,
     roadRough: road.roughnessMap,
@@ -244,4 +311,5 @@ export function createTextureLibrary() {
 export const TEXTURE_NAMES = [
   "road", "roadNormal", "roadRough", "paving", "pavingNormal", "pavingRough",
   "facade", "facadeNormal", "facadeRough", "roof", "roofNormal", "roofRough", "fence",
+  "lawn", "lawnNormal", "lawnRough",
 ];

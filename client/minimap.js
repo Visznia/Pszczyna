@@ -66,7 +66,8 @@ function featureStyle(feature) {
 export function createMinimap(app, world, config = {}) {
   const canvas = app.querySelector("#minimap canvas");
   const context = canvas.getContext("2d");
-  const rangeMeters = config.rangeMeters ?? 520;
+  let rangeMeters = config.rangeMeters ?? 520;
+  let rotateWithCar = false;
   const playerRadius = config.playerRadius ?? 5;
   const mapData = world.getMapData();
   const cells = buildIndex(world, mapData);
@@ -88,13 +89,26 @@ export function createMinimap(app, world, config = {}) {
       }
     },
 
+    /** Width of the map in metres and whether it turns so the car always points up. */
+    setOptions({ range = rangeMeters, rotate = rotateWithCar } = {}) {
+      rangeMeters = range;
+      rotateWithCar = rotate;
+    },
+
     update(position, carObject) {
       if (!mapData.bounds) return;
       const { width, height } = canvas;
       const cx = width / 2;
       const cy = height / 2;
       const scale = width / rangeMeters;
-      const half = rangeMeters / 2;
+      // A rotated map shows the corners of a larger square.
+      const half = (rangeMeters / 2) * (rotateWithCar ? Math.SQRT2 : 1);
+      // Forward is -Z in local space, which is "up" on the map.
+      // (0, 0, -1) rotated by the car quaternion, computed without allocating a Vector3.
+      const q = carObject?.quaternion;
+      const forwardX = q ? -2 * (q.x * q.z + q.w * q.y) : 0;
+      const forwardZ = q ? -(1 - 2 * (q.x * q.x + q.y * q.y)) : -1;
+      const heading = Math.atan2(forwardX, -forwardZ);
 
       context.clearRect(0, 0, width, height);
       context.save();
@@ -103,6 +117,11 @@ export function createMinimap(app, world, config = {}) {
       context.clip();
       context.fillStyle = "#1d2821";
       context.fillRect(0, 0, width, height);
+      if (rotateWithCar) {
+        context.translate(cx, cy);
+        context.rotate(-heading);
+        context.translate(-cx, -cy);
+      }
 
       const visible = new Set();
       for (let x = Math.floor((position.x - half) / CELL_SIZE); x <= Math.floor((position.x + half) / CELL_SIZE); x++) {
@@ -134,14 +153,10 @@ export function createMinimap(app, world, config = {}) {
         }
       }
 
-      // Player arrow: forward is -Z in local space, which is "up" on the map.
-      // (0, 0, -1) rotated by the car quaternion, computed without allocating a Vector3.
-      const q = carObject?.quaternion;
-      const forwardX = q ? -2 * (q.x * q.z + q.w * q.y) : 0;
-      const forwardZ = q ? -(1 - 2 * (q.x * q.x + q.y * q.y)) : -1;
-      const heading = Math.atan2(forwardX, -forwardZ);
+      // Player arrow (always up on a map that turns with the car).
+      context.setTransform(1, 0, 0, 1, 0, 0);
       context.translate(cx, cy);
-      context.rotate(heading);
+      context.rotate(rotateWithCar ? 0 : heading);
       context.beginPath();
       context.moveTo(0, -playerRadius - 5);
       context.lineTo(playerRadius, playerRadius);

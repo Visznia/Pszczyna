@@ -75,6 +75,36 @@ function wet(shader) {
 }
 
 /**
+ * Grass ground: breaks texture tiling with a second, rotated and scaled sample blended by
+ * noise, and adds large dry/lush patches in world space. Gets darker when wet.
+ */
+function ground(shader) {
+  bindUniforms(shader);
+  shader.vertexShader = WORLD_POSITION_VARYING.vertexHead + replace(
+    shader.vertexShader, "#include <begin_vertex>", WORLD_POSITION_VARYING.vertexBody
+  );
+  shader.fragmentShader = "varying vec3 vPszWorld;\n" + replace(
+    shader.fragmentShader,
+    "#include <map_fragment>",
+    /* glsl */ `
+    #ifdef USE_MAP
+      vec2 pszUv2 = mat2(0.8, -0.6, 0.6, 0.8) * vMapUv * 0.43 + vec2(0.31, 0.17);
+      vec4 pszSecond = texture2D(map, pszUv2);
+      float pszMix = smoothstep(0.35, 0.65, pszNoise(vPszWorld.xz * 0.11));
+      vec4 pszFirst = texture2D(map, vMapUv);
+      diffuseColor.rgb /= max(pszFirst.rgb, vec3(1e-3));
+      diffuseColor.rgb *= mix(pszFirst.rgb, pszSecond.rgb, pszMix * 0.6);
+    #endif
+    float pszDry = smoothstep(0.5, 0.85, pszNoise(vPszWorld.xz * 0.025) * 0.7 + pszNoise(vPszWorld.xz * 0.09) * 0.3);
+    float pszLush = smoothstep(0.55, 0.85, pszNoise(vPszWorld.xz * 0.04 + 17.0));
+    diffuseColor.rgb *= mix(vec3(1.0), vec3(1.12, 1.03, 0.72), pszDry * 0.55);
+    diffuseColor.rgb *= mix(vec3(1.0), vec3(0.8, 0.92, 0.78), pszLush * 0.5);
+    diffuseColor.rgb *= mix(1.0, 0.72, uWetness);
+    `
+  );
+}
+
+/**
  * Procedural facade: windows with frames, mullions and sills, brick or plaster, a darker
  * plinth, and lit rooms at night. Per-vertex attributes (see world.js buildWallGeometry):
  *   facade       = (distance along wall, wall length, building seed, flags)
@@ -299,7 +329,7 @@ function impostor(shader, material) {
   `);
 }
 
-const PATCHES = { wet, facade, roof, lamp, lightPool, treeWind, crownWind, grassBlades, impostor };
+const PATCHES = { wet, ground, facade, roof, lamp, lightPool, treeWind, crownWind, grassBlades, impostor };
 
 /** Idempotently installs the shader extension named by `material.userData.shader`. */
 export function applyMaterialShader(material) {

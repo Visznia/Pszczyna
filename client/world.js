@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { TEXTURE_NAMES } from "./textures.js";
+import { applyMaterialShader } from "./materialShaders.js";
 
 const TREE_MODEL_URLS = {
   oak: new URL("../models/trees/oak.glb", import.meta.url).href,
@@ -63,6 +64,21 @@ const GRASSY_AREA_KINDS = new Set([
   "grass", "park", "recreation", "cemetery", "residential", "education", "religious", "orchard", "meadow",
   "village_green", "allotments",
 ]);
+
+// Tints of the lawn texture per land use (the texture already carries the green).
+const LAWN_TINTS = {
+  ground: 0xf0f0e2,
+  grass: 0xffffff,
+  park: 0xeef5e6,
+  forest: 0xa9b99e,
+  recreation: 0xf6f8ea,
+  cemetery: 0xdfe6d4,
+  residential: 0xf2efe0,
+  education: 0xf4f2e4,
+  orchard: 0xe2ebcf,
+  allotments: 0xeae8d0,
+  religious: 0xe8ecdc,
+};
 
 const TEXTURED_AREA_KINDS = new Set([
   "grass", "park", "forest", "recreation", "cemetery", "residential", "education",
@@ -564,18 +580,24 @@ export class GameWorld {
     // Impostor atlases are added to this same object later (tiles reference it by name).
     this.textures = Object.assign(this.textures ?? {}, createTextureLibrary(), {
       signs: this.createSignTexture(),
-      grass: this.createGrassTexture(0.2),
       field: this.createFieldTexture(),
     });
     this.bindTextureAliases();
 
-    const groundTexture = this.grassTexture.clone();
-    groundTexture.repeat.set(this.areaSize / 12, this.areaSize / 12);
-    groundTexture.needsUpdate = true;
-    const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(this.areaSize, this.areaSize),
-      new THREE.MeshStandardMaterial({ color: 0x78966a, map: groundTexture, roughness: 1 })
-    );
+    // UVs in metres, like the area meshes, so the lawn has the same scale everywhere.
+    const groundGeometry = new THREE.PlaneGeometry(this.areaSize, this.areaSize);
+    const groundUv = groundGeometry.attributes.uv;
+    for (let index = 0; index < groundUv.count; index++) {
+      groundUv.setXY(index, groundUv.getX(index) * this.areaSize, groundUv.getY(index) * this.areaSize);
+    }
+    const groundMaterial = new THREE.MeshStandardMaterial({
+      color: LAWN_TINTS.ground,
+      ...this.textureSet("lawn"),
+      roughness: 1,
+    });
+    groundMaterial.userData.shader = "ground";
+    applyMaterialShader(groundMaterial);
+    const ground = new THREE.Mesh(groundGeometry, groundMaterial);
     ground.rotation.x = -Math.PI / 2;
     ground.receiveShadow = true;
     ground.renderOrder = GROUND_ORDER.ground;
@@ -585,13 +607,12 @@ export class GameWorld {
 
   /** Inside the worker textures are only names; the main thread swaps in the real ones. */
   useTextureTokens() {
-    const names = [...TEXTURE_NAMES, "signs", "grass", "field", "impostor-oak", "impostor-pine"];
+    const names = [...TEXTURE_NAMES, "signs", "field", "impostor-oak", "impostor-pine"];
     this.textures = Object.fromEntries(names.map((name) => [name, { isTextureToken: true, name }]));
     this.bindTextureAliases();
   }
 
   bindTextureAliases() {
-    this.grassTexture = this.textures.grass;
     this.roadTexture = this.textures.road;
     this.facadeTexture = this.textures.facade;
     this.roofTexture = this.textures.roof;
@@ -766,38 +787,6 @@ export class GameWorld {
 
   getTexture(name) {
     return this.textures?.[name] ?? null;
-  }
-
-  createGrassTexture(repeat) {
-    const canvas = document.createElement("canvas");
-    canvas.width = 128;
-    canvas.height = 128;
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("Nie udało się utworzyć tekstury trawy");
-
-    context.fillStyle = "#f4faed";
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    for (let index = 0; index < 1800; index++) {
-      const seed = index + 1;
-      const x = deterministicUnit(seed * 7) * canvas.width;
-      const y = deterministicUnit(seed * 13) * canvas.height;
-      const length = 1 + deterministicUnit(seed * 17) * 5;
-      context.strokeStyle = deterministicUnit(seed * 19) > 0.5 ? "#9db77e" : "#c2d1a5";
-      context.globalAlpha = 0.14 + deterministicUnit(seed * 23) * 0.2;
-      context.lineWidth = 0.6 + deterministicUnit(seed * 29) * 0.8;
-      context.beginPath();
-      context.moveTo(x, y);
-      context.lineTo(x + (deterministicUnit(seed * 31) - 0.5) * 2, y - length);
-      context.stroke();
-    }
-
-    const texture = new THREE.CanvasTexture(canvas);
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.wrapS = THREE.RepeatWrapping;
-    texture.wrapT = THREE.RepeatWrapping;
-    texture.repeat.set(repeat, repeat);
-    texture.anisotropy = 4;
-    return texture;
   }
 
   createFieldTexture() {
@@ -1731,14 +1720,15 @@ export class GameWorld {
       for (const part of parts) part.dispose();
       if (!geometry) continue;
       const rank = AREA_RANKS[kind] ?? 1;
-      const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-        color: AREA_COLORS[kind],
-        map: kind === "farmland"
-          ? this.fieldTexture
-          : TEXTURED_AREA_KINDS.has(kind) ? this.grassTexture : null,
+      const lawn = TEXTURED_AREA_KINDS.has(kind);
+      const material = new THREE.MeshStandardMaterial({
+        color: lawn ? LAWN_TINTS[kind] ?? 0xffffff : AREA_COLORS[kind],
+        ...(lawn ? this.textureSet("lawn") : { map: kind === "farmland" ? this.fieldTexture : null }),
         roughness: 1,
         side: THREE.DoubleSide,
-      }));
+      });
+      if (lawn) material.userData.shader = "ground";
+      const mesh = new THREE.Mesh(geometry, material);
       mesh.receiveShadow = true;
       makeGroundLayer(mesh, (kind === "water" ? GROUND_ORDER.water : GROUND_ORDER.area) + rank);
       this.scene.add(mesh);

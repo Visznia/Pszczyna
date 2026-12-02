@@ -1,5 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<osm version="0.6" generator="openstreetmap-cgimap 2.1.1 (2476414 spike-06.openstreetmap.org)" copyright="OpenStreetMap and contributors" attribution="http://www.openstreetmap.org/copyright" license="http://opendatacommons.org/licenses/odbl/1-0/">
+<?xml version="1.0" encoding="UTF-8"?><osm version="0.6" generator="openstreetmap-cgimap 2.1.1 (2476414 spike-06.openstreetmap.org)" copyright="OpenStreetMap and contributors" attribution="http://www.openstreetmap.org/copyright" license="http://opendatacommons.org/licenses/odbl/1-0/">
  <bounds minlat="49.9604400" minlon="18.9235600" maxlat="49.9828000" maxlon="18.9615400"/>
  <node id="26338898" visible="true" version="9" changeset="155884042" timestamp="2024-08-28T14:30:19Z" user="gscscnd" uid="1701828" lat="49.9833309" lon="18.9569439"/>
  <node id="26338900" visible="true" version="10" changeset="28899145" timestamp="2015-02-17T00:55:05Z" user="sorbovit" uid="2274433" lat="49.9657059" lon="18.9582066"/>
@@ -100850,7 +100849,7 @@
   <nd ref="3701829162"/>
   <nd ref="3701829165"/>
   <nd ref="3701829197"/>
- </way>
+ <tag k="landuse" v="flowerbed"/></way>
  <way id="370386057" visible="true" version="8" changeset="164737560" timestamp="2025-04-09T18:18:54Z" user="uprkos" uid="11239973">
   <nd ref="3740923622"/>
   <nd ref="3740923621"/>

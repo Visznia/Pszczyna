@@ -149,6 +149,7 @@ export function createEnvironment({ renderer, scene, config = {} }) {
     fogStartRatio: 0.42,
     night: 0,
     mist: 0,
+    morningMist: config.morningMist !== false,
   };
 
   // --- lights -------------------------------------------------------------------------
@@ -160,7 +161,7 @@ export function createEnvironment({ renderer, scene, config = {} }) {
   keyLight.shadow.radius = 3;
   keyLight.shadow.blurSamples = 8;
   keyLight.shadow.autoUpdate = false;
-  const shadowExtent = 45;
+  let shadowExtent = 45;
   Object.assign(keyLight.shadow.camera, {
     left: -shadowExtent, right: shadowExtent, top: shadowExtent, bottom: -shadowExtent, near: 1, far: 700,
   });
@@ -265,7 +266,7 @@ export function createEnvironment({ renderer, scene, config = {} }) {
 
     // Dawn mist: strongest around 6:00, gone by 9:30, suppressed by rain.
     const mistTime = Math.exp(-(((state.hours - 5.8) / 1.4) ** 2));
-    state.mist = mistTime * (1 - weather.rain) * (config.morningMist === false ? 0 : 1);
+    state.mist = mistTime * (1 - weather.rain) * (state.morningMist ? 1 : 0);
     const fogAmount = Math.min(1, weather.fog + state.mist);
 
     // Lights: the sun by day, the moon (opposite direction) by night.
@@ -330,7 +331,23 @@ export function createEnvironment({ renderer, scene, config = {} }) {
   return {
     keyLight,
     hemisphere,
-    shadowExtent,
+    get shadowExtent() {
+      return shadowExtent;
+    },
+    /** Half-size (m) of the square around the car that receives sun shadows. */
+    setShadowExtent(extent) {
+      shadowExtent = extent;
+      Object.assign(keyLight.shadow.camera, { left: -extent, right: extent, top: extent, bottom: -extent });
+      keyLight.shadow.camera.updateProjectionMatrix();
+      keyLight.shadow.needsUpdate = true;
+    },
+    /** Real minutes per game day while time flows. */
+    setDayLength(minutes) {
+      state.timeScale = 24 / (minutes * 60);
+    },
+    setMorningMist(enabled) {
+      state.morningMist = enabled;
+    },
     get hours() {
       return state.hours;
     },

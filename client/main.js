@@ -5,12 +5,13 @@ import { KTX2Loader } from "three/addons/loaders/KTX2Loader.js";
 import { GameWorld, setModelKtx2Loader } from "./world.js";
 import { createTileStreamer } from "./tileStreamer.js";
 import { Car } from "./car.js";
-import { FollowCamera } from "./camera.js";
+import { CAMERA_MODES, FollowCamera } from "./camera.js";
 import { createHud } from "./hud.js";
 import { createMinimap } from "./minimap.js";
 import { createSpawnPicker, getSavedSpawn } from "./spawnPicker.js";
 import { createOsmEditor } from "./osmEditor.js";
-import { createEnvironment, WEATHER } from "./environment.js";
+import { createEnvironment } from "./environment.js";
+import { createSettingsSchema, createSettingsStore } from "./settings.js";
 import { createPostprocessing } from "./postprocessing.js";
 import { bakeTreeImpostors } from "./treeImpostors.js";
 import { createGrassField } from "./grassField.js";
@@ -21,8 +22,6 @@ if (!configResponse.ok) throw new Error(`Nie udało się pobrać konfiguracji gr
 const gameConfig = await configResponse.json();
 const graphicsConfig = gameConfig.graphics ?? {};
 const qualityPresets = graphicsConfig.qualityPresets ?? {};
-const initialRenderDistance = graphicsConfig.renderDistance ?? gameConfig.camera.far ?? 2500;
-const fogStartRatio = THREE.MathUtils.clamp(graphicsConfig.fogStartRatio ?? 0.42, 0.1, 0.9);
 
 // No MSAA and no alpha: the image goes through the post-processing chain (SMAA at the end).
 const renderer = new THREE.WebGLRenderer({
@@ -42,7 +41,6 @@ setModelKtx2Loader(new KTX2Loader().setTranscoderPath(`${import.meta.env.BASE_UR
 
 const scene = new THREE.Scene();
 const environment = createEnvironment({ renderer, scene, config: graphicsConfig });
-environment.setRenderDistance(initialRenderDistance, fogStartRatio);
 const sun = environment.keyLight;
 
 await RAPIER.init();
@@ -107,127 +105,169 @@ window.pszczyna = {
 };
 const spawnPicker = createSpawnPicker(app, gameWorld, car);
 const osmEditor = createOsmEditor(app);
-const minRenderDistance = graphicsConfig.minRenderDistance ?? 600;
-const maxRenderDistance = graphicsConfig.maxRenderDistance ?? 4000;
-const qualityStorageKey = "pszczyna.graphics.quality";
-const shadowsStorageKey = "pszczyna.graphics.shadows";
-const distanceStorageKey = "pszczyna.graphics.renderDistance";
-const storedQuality = localStorage.getItem(qualityStorageKey);
-const initialQuality = storedQuality && qualityPresets[storedQuality]
-  ? storedQuality
-  : (graphicsConfig.defaultQuality ?? "medium");
-if (!qualityPresets[initialQuality]) {
-  throw new Error(`Nieznany preset jakości grafiki: ${initialQuality}`);
-}
+// --- settings ------------------------------------------------------------------------------
+const settings = createSettingsStore(createSettingsSchema(gameConfig), { presets: qualityPresets });
+let fpsLimit = 0;
+let speedFov = 7;
+let baseFieldOfView = gameConfig.camera.fieldOfView ?? 60;
+const TONE_MAPPINGS = {
+  aces: THREE.ACESFilmicToneMapping,
+  agx: THREE.AgXToneMapping,
+  neutral: THREE.NeutralToneMapping,
+  reinhard: THREE.ReinhardToneMapping,
+};
 
-let currentQuality = initialQuality;
-const storedShadows = localStorage.getItem(shadowsStorageKey);
-let shadowsEnabled = storedShadows === null
-  ? (graphicsConfig.defaultShadows ?? true)
-  : storedShadows === "true";
-
-function applyTreeQuality() {
-  const preset = qualityPresets[currentQuality];
-  gameWorld.setTreeQuality(preset.treeDensity, shadowsEnabled && preset.treeShadows);
-}
-
-function setGraphicsQuality(quality, persist = true) {
-  const preset = qualityPresets[quality];
-  if (!preset) throw new Error(`Nieznany preset jakości grafiki: ${quality}`);
-  currentQuality = quality;
-  renderer.setPixelRatio(Math.min(devicePixelRatio * preset.renderScale, 2));
+function applyResolution() {
+  renderer.setPixelRatio(Math.min(devicePixelRatio * settings.get("renderScale"), 2));
   renderer.setSize(innerWidth, innerHeight);
   postprocessing.resize();
-  postprocessing.setQuality({ ao: preset.ao ?? true, bloom: preset.bloom ?? true, aoSamples: preset.aoSamples ?? 12 });
-  grassField.setDensity(preset.grassDensity ?? 70);
-  if (sun.shadow.mapSize.x !== preset.shadowMapSize) {
-    sun.shadow.map?.dispose();
-    sun.shadow.map = null;
-    sun.shadow.mapSize.set(preset.shadowMapSize, preset.shadowMapSize);
-    sun.shadow.needsUpdate = true;
-  }
-  sun.shadow.radius = preset.shadowRadius;
-  sun.shadow.blurSamples = quality === "high" ? 12 : quality === "medium" ? 8 : 4;
-  applyTreeQuality();
-  if (persist) localStorage.setItem(qualityStorageKey, quality);
 }
 
-function setShadowsEnabled(enabled, persist = true) {
-  shadowsEnabled = enabled;
+function applyShadows() {
+  const enabled = settings.get("shadows");
+  const size = settings.get("shadowMapSize");
   renderer.shadowMap.enabled = enabled;
-  if (sun.castShadow !== enabled) {
+  if (sun.castShadow !== enabled || sun.shadow.mapSize.x !== size) {
     sun.shadow.map?.dispose();
     sun.shadow.map = null;
-    if (enabled) sun.shadow.needsUpdate = true;
   }
   sun.castShadow = enabled;
-  applyTreeQuality();
-  if (persist) localStorage.setItem(shadowsStorageKey, String(enabled));
+  sun.shadow.mapSize.set(size, size);
+  sun.shadow.radius = settings.get("shadowSoftness");
+  sun.shadow.blurSamples = size >= 4096 ? 12 : size >= 2048 ? 8 : 4;
+  sun.shadow.needsUpdate = true;
+  gameWorld.setTreeQuality(settings.get("treeDensity"), enabled && settings.get("treeShadows"));
 }
 
-setGraphicsQuality(currentQuality, false);
-setShadowsEnabled(shadowsEnabled, false);
-hud.bindGraphicsSettings({
-  quality: currentQuality,
-  shadows: shadowsEnabled,
-  onQualityChange: (quality) => setGraphicsQuality(quality),
-  onShadowsChange: (enabled) => setShadowsEnabled(enabled),
+function applyPostprocessing() {
+  const bloomStrength = settings.get("bloomStrength");
+  postprocessing.setQuality({
+    ao: settings.get("ao"),
+    aoSamples: settings.get("aoSamples"),
+    bloom: settings.get("bloom") && bloomStrength > 0,
+    bloomStrength,
+    antialiasing: settings.get("antialiasing"),
+  });
+}
+
+function applyRenderDistance() {
+  const distance = settings.get("renderDistance");
+  cameraController.camera.far = distance;
+  cameraController.camera.updateProjectionMatrix();
+  environment.setRenderDistance(distance, settings.get("fogStart"));
+}
+
+function applyDriving() {
+  Object.assign(car.assists, {
+    power: settings.get("enginePower"),
+    grip: settings.get("tireGrip"),
+    brakes: settings.get("brakeStrength"),
+    steering: settings.get("steeringSpeed"),
+    steeringReturn: settings.get("steeringReturn"),
+    handbrakeSlide: settings.get("handbrakeSlide"),
+    stability: settings.get("stabilityAssist"),
+    speedLimit: settings.get("speedLimiter"),
+    bodyMotion: settings.get("bodyMotion"),
+  });
+}
+
+function applyLayout() {
+  hud.setLayout({
+    hud: settings.get("showHud"),
+    speedometer: settings.get("showSpeedometer"),
+    speedLimit: settings.get("showSpeedLimit"),
+    fps: settings.get("showFps"),
+    minimap: settings.get("showMinimap"),
+    location: settings.get("showLocation"),
+    controls: settings.get("showControls"),
+    scale: settings.get("uiScale"),
+  });
+}
+
+/** Which apply function each option needs; several options share one. */
+const SETTING_APPLIERS = {
+  renderScale: applyResolution,
+  antialiasing: applyPostprocessing,
+  fpsLimit: () => { fpsLimit = settings.get("fpsLimit"); },
+  toneMapping: () => { renderer.toneMapping = TONE_MAPPINGS[settings.get("toneMapping")]; },
+  exposure: () => { renderer.toneMappingExposure = settings.get("exposure"); },
+  shadows: applyShadows,
+  shadowMapSize: applyShadows,
+  shadowSoftness: applyShadows,
+  shadowDistance: () => environment.setShadowExtent(settings.get("shadowDistance")),
+  treeShadows: applyShadows,
+  treeDensity: applyShadows,
+  ao: applyPostprocessing,
+  aoSamples: applyPostprocessing,
+  bloom: applyPostprocessing,
+  bloomStrength: applyPostprocessing,
+  renderDistance: applyRenderDistance,
+  fogStart: applyRenderDistance,
+  grassDensity: () => grassField.setDensity(settings.get("grassDensity")),
+  hours: () => environment.setTime(settings.get("hours")),
+  timeFlow: () => environment.setTimeFlow(settings.get("timeFlow")),
+  dayLength: () => environment.setDayLength(settings.get("dayLength")),
+  weather: () => environment.setWeather(settings.get("weather")),
+  morningMist: () => environment.setMorningMist(settings.get("morningMist")),
+  cameraMode: () => { cameraController.mode = settings.get("cameraMode"); },
+  fieldOfView: () => { baseFieldOfView = settings.get("fieldOfView"); },
+  speedFov: () => { speedFov = settings.get("speedFov"); },
+  cameraDistance: () => { cameraController.distance = settings.get("cameraDistance"); },
+  cameraHeight: () => { cameraController.height = settings.get("cameraHeight"); },
+  cameraSmoothing: () => { cameraController.smoothing = settings.get("cameraSmoothing"); },
+  units: () => hud.setUnits(settings.get("units")),
+  minimapRange: () => minimap.setOptions({ range: settings.get("minimapRange") }),
+  minimapRotate: () => minimap.setOptions({ rotate: settings.get("minimapRotate") }),
+};
+for (const key of ["enginePower", "tireGrip", "brakeStrength", "steeringSpeed", "steeringReturn", "handbrakeSlide", "stabilityAssist", "speedLimiter", "bodyMotion"]) {
+  SETTING_APPLIERS[key] = applyDriving;
+}
+for (const key of ["showHud", "showSpeedometer", "showSpeedLimit", "showFps", "showMinimap", "showLocation", "showControls", "uiScale"]) {
+  SETTING_APPLIERS[key] = applyLayout;
+}
+
+// Everything once at start (shared appliers run once), then each change as it happens.
+for (const applier of new Set(Object.values(SETTING_APPLIERS))) applier();
+settings.onChange((key, _value, source) => {
+  // The clock moving on its own only refreshes the slider; the environment already has the time.
+  if (source === "flow") return;
+  SETTING_APPLIERS[key]?.();
+});
+hud.bindSettings(settings);
+cameraController.onZoom = (distance) => settings.set("cameraDistance", distance);
+window.pszczyna.settings = settings;
+
+// C cycles the camera view, H hides the HUD.
+addEventListener("keydown", (event) => {
+  const target = event.target;
+  if (event.repeat || (target instanceof HTMLElement &&
+    (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)))) return;
+  if (event.code === "KeyC") {
+    const modes = CAMERA_MODES;
+    settings.set("cameraMode", modes[(modes.indexOf(settings.get("cameraMode")) + 1) % modes.length]);
+  } else if (event.code === "KeyH") {
+    settings.set("showHud", !settings.get("showHud"));
+  }
 });
 
-const storedDistance = Number(localStorage.getItem(distanceStorageKey));
-const initialDistance = Number.isFinite(storedDistance) && storedDistance > 0
-  ? THREE.MathUtils.clamp(storedDistance, minRenderDistance, maxRenderDistance)
-  : THREE.MathUtils.clamp(initialRenderDistance, minRenderDistance, maxRenderDistance);
-hud.bindRenderDistance({
-  min: minRenderDistance,
-  max: maxRenderDistance,
-  value: initialDistance,
-  onChange: (distance) => {
-    cameraController.camera.far = distance;
-    cameraController.camera.updateProjectionMatrix();
-    environment.setRenderDistance(distance, fogStartRatio);
-    localStorage.setItem(distanceStorageKey, String(distance));
-  },
-});
-
-const hoursStorageKey = "pszczyna.environment.hours";
-const timeFlowStorageKey = "pszczyna.environment.timeFlow";
-const weatherStorageKey = "pszczyna.environment.weather";
-const storedHours = Number(localStorage.getItem(hoursStorageKey));
-if (localStorage.getItem(hoursStorageKey) !== null && Number.isFinite(storedHours)) environment.setTime(storedHours);
-environment.setTimeFlow(localStorage.getItem(timeFlowStorageKey) === "true");
-const storedWeather = localStorage.getItem(weatherStorageKey);
-if (storedWeather && WEATHER[storedWeather]) environment.setWeather(storedWeather);
-const environmentControls = hud.bindEnvironment({
-  hours: environment.hours,
-  timeFlow: environment.timeFlow,
-  weather: environment.weather,
-  onTimeChange: (hours) => {
-    environment.setTime(hours);
-    localStorage.setItem(hoursStorageKey, String(hours));
-  },
-  onTimeFlowChange: (enabled) => {
-    environment.setTimeFlow(enabled);
-    localStorage.setItem(timeFlowStorageKey, String(enabled));
-  },
-  onWeatherChange: (weather) => {
-    environment.setWeather(weather);
-    localStorage.setItem(weatherStorageKey, weather);
-  },
-});
 let environmentUiTime = 0;
 
 const clock = new THREE.Clock();
 let fpsFrames = 0;
 let fpsTime = 0;
-let shadowFrame = 0;
 let locationUpdateTime = 1;
 const physicsStep = 1 / 60;
 let physicsAccumulator = 0;
-const baseFieldOfView = gameConfig.camera.fieldOfView ?? 60;
 
-function animate() {
+let lastFrameTime = 0;
+
+function animate(now = performance.now()) {
   requestAnimationFrame(animate);
+  // Optional frame cap: skip animation frames until the interval has passed.
+  if (fpsLimit > 0) {
+    if (now - lastFrameTime < 1000 / fpsLimit - 2) return;
+    lastFrameTime = now;
+  }
   const dt = Math.min(clock.getDelta(), 0.1);
   if (osmEditor.isOpen()) {
     physicsAccumulator = 0;
@@ -239,14 +279,16 @@ function animate() {
   } else {
     physicsAccumulator += dt;
     while (physicsAccumulator >= physicsStep) {
+      car.savePreviousState();
       car.update(physicsStep);
       worldPhysics.step();
-      car.sync();
       physicsAccumulator -= physicsStep;
     }
   }
+  car.sync(physicsAccumulator / physicsStep);
   environment.update(dt, car.position, cameraController.camera);
-  if (shadowFrame++ % 2 === 0) sun.shadow.needsUpdate = true;
+  // Every frame: refreshing every other frame made the car's shadow lag and jump behind it.
+  sun.shadow.needsUpdate = true;
   cameraController.update(dt);
 
   tileStreamer.update(car.position, cameraController.camera.far);
@@ -256,14 +298,13 @@ function animate() {
   environmentUiTime += dt;
   if (environment.timeFlow && environmentUiTime > 0.5) {
     environmentUiTime = 0;
-    environmentControls.setHours(environment.hours);
-    localStorage.setItem(hoursStorageKey, String(environment.hours));
+    settings.set("hours", Math.round(environment.hours * 4) / 4, "flow");
   }
   minimap.update(car.position, car.object);
   const telemetry = car.getTelemetry();
   hud.update(telemetry);
   const speedRatio = THREE.MathUtils.clamp(telemetry.speedKmh / 125, 0, 1);
-  const targetFieldOfView = baseFieldOfView + speedRatio * 7;
+  const targetFieldOfView = baseFieldOfView + speedRatio * speedFov;
   cameraController.camera.fov = THREE.MathUtils.lerp(
     cameraController.camera.fov,
     targetFieldOfView,

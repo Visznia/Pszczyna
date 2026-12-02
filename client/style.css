@@ -207,36 +207,76 @@ canvas { display: block; }
   z-index: 5;
   left: 24px;
   top: 66px;
-  width: min(290px, calc(100vw - 48px));
-  padding: 16px;
+  width: min(360px, calc(100vw - 48px));
+  max-height: calc(100vh - 90px);
+  flex-direction: column;
   border: 1px solid rgba(255,255,255,.14);
   border-radius: 14px;
-  background: rgba(8,13,20,.88);
+  background: rgba(8,13,20,.9);
   box-shadow: 0 12px 40px rgba(0,0,0,.3);
   backdrop-filter: blur(14px);
+  overflow: hidden;
 }
 
-#graphics-settings.open { display: block; }
-#graphics-settings label { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; }
+#graphics-settings.open { display: flex; }
+.settings-tabs {
+  display: flex;
+  gap: 2px;
+  padding: 8px 8px 0;
+  border-bottom: 1px solid rgba(255,255,255,.1);
+  overflow-x: auto;
+}
+.settings-tabs button {
+  flex: 1 0 auto;
+  padding: 8px 9px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  color: #aab7c5;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.settings-tabs button:hover { color: #eef6ff; }
+.settings-tabs button[aria-selected="true"] { color: #eef6ff; border-bottom-color: #85b8e4; }
+.settings-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 6px 16px 10px; }
+.settings-page h3 {
+  margin: 14px 0 4px;
+  color: #85b8e4;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .14em;
+  text-transform: uppercase;
+}
+.setting { padding: 7px 0; }
+.setting + .setting { border-top: 1px solid rgba(255,255,255,.05); }
+#graphics-settings label { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 13px; cursor: pointer; }
 #graphics-settings output { color: #a9cbea; font-variant-numeric: tabular-nums; white-space: nowrap; }
-#graphics-quality,
-#weather {
+.setting-checkbox label { justify-content: flex-start !important; }
+.setting input[type="checkbox"] { margin: 0; accent-color: #85b8e4; }
+.setting input[type="range"] { width: 100%; margin: 8px 0 0; accent-color: #85b8e4; }
+.setting select {
   width: 100%;
-  margin: 8px 0 12px;
-  padding: 8px;
+  margin-top: 6px;
+  padding: 7px 8px;
   border: 1px solid rgba(255,255,255,.16);
   border-radius: 8px;
   color: #eef6ff;
   background: #18212b;
   font: inherit;
+  font-size: 13px;
 }
-.graphics-checkbox { align-items: center; justify-content: flex-start !important; margin: 0 0 14px; }
-.graphics-checkbox input { accent-color: #85b8e4; }
-#render-distance,
-#time-of-day { width: 100%; margin: 15px 0 2px; accent-color: #85b8e4; }
-#graphics-settings { max-height: calc(100vh - 90px); overflow-y: auto; }
+.setting-preset::after { content: " •"; color: #85b8e4; }
 #graphics-settings p { margin: 4px 0 0; color: #aab7c5; font-size: 11px; line-height: 1.45; }
+.settings-footer {
+  display: grid;
+  gap: 6px;
+  padding: 10px 16px 14px;
+  border-top: 1px solid rgba(255,255,255,.1);
+}
+#settings-reset,
 #start-position-toggle,
+#osm-editor-toggle,
 .spawn-picker-actions button {
   padding: 9px 12px;
   border: 1px solid rgba(255,255,255,.16);
@@ -246,21 +286,20 @@ canvas { display: block; }
   font: inherit;
   cursor: pointer;
 }
-#start-position-toggle { width: 100%; margin-top: 12px; }
-#osm-editor-toggle {
-  width: 100%;
-  margin-top: 8px;
-  padding: 9px 12px;
-  border: 1px solid rgba(255,255,255,.16);
-  border-radius: 8px;
-  color: #eef6ff;
-  background: #243543;
-  font: inherit;
-  cursor: pointer;
-}
-#osm-editor-toggle:hover { background: #315069; }
+#settings-reset { background: transparent; color: #c9d6e2; }
+#settings-reset:hover,
+#osm-editor-toggle:hover,
 #start-position-toggle:hover,
 .spawn-picker-actions button:hover:not(:disabled) { background: #315069; }
+
+/* HUD layout options from the settings panel. */
+#app [hidden] { display: none !important; }
+#hud, #minimap, #location, #status { zoom: var(--ui-scale, 1); }
+body.hud-hidden #hud,
+body.hud-hidden #minimap,
+body.hud-hidden #location,
+body.hud-hidden #status,
+body.hud-hidden #graphics-settings-toggle:not([aria-expanded="true"]) { display: none; }
 #spawn-picker-confirm { background: #28664d !important; }
 .spawn-picker-actions button:disabled { opacity: .45; cursor: not-allowed; }
 
