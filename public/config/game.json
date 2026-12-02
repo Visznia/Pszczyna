@@ -1,0 +1,103 @@
+{
+  "poiModels": {
+    "amenity:bench": "models/props/park-bench-dc8b62.glb",
+    "bus_stop": "models/props/bus-shelter-f786b4.glb",
+    "amenity:waste_basket": "models/props/wastepaper-bin-8f76b5.glb"
+  },
+  "car": {
+    "mass": 1250,
+    "forwardForce": 6500,
+    "reverseForce": 1800,
+    "brakeForce": 3200,
+    "forwardSpeedLimit": 22,
+    "reverseSpeedLimit": 5.5,
+    "linearRestitution": 0.05,
+    "friction": 0.05,
+    "linearDamping": 0.08,
+    "angularDamping": 4,
+    "coastingDamping": 0.08,
+    "handbrakeDamping": 0.4,
+    "wheelbase": 2.7,
+    "maxSteeringAngle": 0.58,
+    "steeringSpeedFalloff": 300,
+    "steeringRate": 2.6,
+    "maxYawRate": 1.2,
+    "maxLateralAcceleration": 6,
+    "lateralGripResponse": 2.5,
+    "tireFriction": 0.9,
+    "gravityScale": 1,
+    "body": {
+      "length": 4.2,
+      "width": 1.9,
+      "height": 0.55,
+      "color": "#d33c32"
+    },
+    "cabin": {
+      "length": 2.05,
+      "width": 1.62,
+      "height": 0.62,
+      "color": "#26394a"
+    },
+    "collider": {
+      "halfWidth": 0.95,
+      "halfHeight": 0.55,
+      "halfLength": 2.1
+    }
+  },
+  "camera": {
+    "distance": 10.5,
+    "height": 5.2,
+    "near": 0.3,
+    "far": 2500,
+    "fieldOfView": 60
+  },
+  "graphics": {
+    "renderDistance": 1000,
+    "minRenderDistance": 200,
+    "maxRenderDistance": 2000,
+    "fogStartRatio": 0.42,
+    "exposure": 1.15,
+    "defaultQuality": "high",
+    "defaultShadows": true,
+    "qualityPresets": {
+      "low": {
+        "renderScale": 0.5,
+        "shadowMapSize": 512,
+        "shadowRadius": 2.5,
+        "treeDensity": 0.4,
+        "treeShadows": false,
+        "ao": false,
+        "bloom": false,
+        "grassDensity": 25
+      },
+      "medium": {
+        "renderScale": 0.75,
+        "shadowMapSize": 2048,
+        "shadowRadius": 3,
+        "treeDensity": 0.65,
+        "treeShadows": false,
+        "ao": true,
+        "bloom": true,
+        "aoSamples": 8,
+        "grassDensity": 60
+      },
+      "high": {
+        "renderScale": 1,
+        "shadowMapSize": 4096,
+        "shadowRadius": 9,
+        "treeDensity": 0.65,
+        "treeShadows": true,
+        "ao": true,
+        "bloom": true,
+        "aoSamples": 16,
+        "grassDensity": 95
+      }
+    },
+    "startHour": 13,
+    "morningMist": true
+  },
+  "minimap": {
+    "rangeMeters": 520,
+    "playerRadius": 5
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "pszczyna-drive-3d",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "fetch-map": "node scripts/fetch-map.mjs",
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "test": "node --test",
+    "preview": "vite preview --host 127.0.0.1",
+    "start": "node server/server.js"
+  },
+  "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.19.3",
+    "express": "^5.1.0",
+    "fast-xml-parser": "^5.3.2",
+    "three": "^0.182.0"
+  },
+  "devDependencies": {
+    "vite": "^7.2.4"
+  }
+}
