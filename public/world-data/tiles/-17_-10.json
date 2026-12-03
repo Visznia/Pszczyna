@@ -1,1 +1,1 @@
-{"buildings":[],"trees":[],"pois":[{"kind":"give_way","name":null,"lon":18.8554135,"lat":50.0154209,"approaches":[{"dx":-0.987,"dz":-0.161,"width":6.5,"oneway":false,"back":0}]}],"obstacles":[]}
+{"buildings":[],"trees":[],"pois":[{"kind":"give_way","name":null,"lon":18.8554135,"lat":50.0154209,"approaches":[{"dx":-0.987,"dz":-0.161,"width":5.5,"oneway":false,"back":0}]}],"obstacles":[]}

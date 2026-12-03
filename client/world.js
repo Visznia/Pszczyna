@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { TEXTURE_NAMES } from "./textures.js";
+import { buildRoadNetwork } from "./roadNetwork.js";
 import { applyMaterialShader } from "./materialShaders.js";
 
 const TREE_MODEL_URLS = {
@@ -119,6 +120,12 @@ const NO_WINDOW_KINDS = new Set([
   "silo", "transformer_tower", "ruins",
 ]);
 const RESIDENTIAL_KINDS = new Set(["detached", "house", "residential", "yes", "terrace"]);
+const HOUSE_KINDS = new Set([
+  "house", "detached", "semidetached_house", "terrace", "bungalow", "farm", "cabin", "villa", "static_caravan",
+]);
+const SHED_KINDS = new Set([
+  "garage", "garages", "shed", "carport", "hut", "outbuilding", "allotment_house", "kiosk", "service", "roof",
+]);
 
 /**
  * Everything lying flat on the ground (land use, water, roads, paths, markings) is drawn
@@ -358,10 +365,77 @@ function distanceToSegmentSquared(x, z, a, b) {
   return (x - px) ** 2 + (z - pz) ** 2;
 }
 
-function offsetPolyline(points, offset) {
+/** Drops vertices on (nearly) straight wall runs and duplicate points of a closed footprint. */
+export function simplifyFootprint(footprint, minTurn = 0.2) {
+  let points = footprint.slice();
+  for (let changed = true; changed && points.length > 3;) {
+    changed = false;
+    for (let index = 0; index < points.length; index++) {
+      const previous = points[(index - 1 + points.length) % points.length];
+      const point = points[index];
+      const next = points[(index + 1) % points.length];
+      const ax = point.x - previous.x;
+      const az = point.z - previous.z;
+      const bx = next.x - point.x;
+      const bz = next.z - point.z;
+      const la = Math.hypot(ax, az);
+      const lb = Math.hypot(bx, bz);
+      const turn = la < 0.3 || lb < 0.3 ? 0 : Math.abs(Math.asin(THREE.MathUtils.clamp((ax * bz - az * bx) / (la * lb), -1, 1)));
+      if (turn < minTurn && (ax * bx + az * bz >= 0 || la < 0.3 || lb < 0.3)) {
+        points.splice(index, 1);
+        changed = true;
+        break;
+      }
+    }
+  }
+  return points;
+}
+
+/**
+ * Splits a six-corner footprint with one inner (reflex) corner — an L — into two four-corner
+ * parts by extending one wall from the inner corner. Returns the larger part first, or null.
+ */
+export function splitLShape(points) {
+  if (points.length !== 6) return null;
+  const winding = Math.sign(signedFootprintArea(points)) || 1;
+  const reflex = points.findIndex((point, index) => {
+    const previous = points[(index + 5) % 6];
+    const next = points[(index + 1) % 6];
+    const cross = (point.x - previous.x) * (next.z - point.z) - (point.z - previous.z) * (next.x - point.x);
+    return Math.sign(cross) === -winding && Math.abs(cross) > 1e-6;
+  });
+  if (reflex < 0) return null;
+  const at = (offset) => points[(reflex + offset + 6) % 6];
+  // Extending the incoming wall hits the wall opposite (indices +2/+3); the outgoing one +3/+4.
+  const candidates = [];
+  const intersect = (origin, direction, a, b) => {
+    const ex = b.x - a.x;
+    const ez = b.z - a.z;
+    const denominator = direction.x * ez - direction.z * ex;
+    if (Math.abs(denominator) < 1e-9) return null;
+    const t = ((a.x - origin.x) * ez - (a.z - origin.z) * ex) / denominator;
+    const s = ((a.x - origin.x) * direction.z - (a.z - origin.z) * direction.x) / denominator;
+    if (t <= 0.1 || s < -0.02 || s > 1.02) return null;
+    return { x: origin.x + direction.x * t, z: origin.z + direction.z * t };
+  };
+  const r = at(0);
+  const incoming = { x: r.x - at(-1).x, z: r.z - at(-1).z };
+  const outgoing = { x: r.x - at(1).x, z: r.z - at(1).z };
+  const hitA = intersect(r, incoming, at(2), at(3));
+  if (hitA) candidates.push([[r, at(1), at(2), hitA], [hitA, at(3), at(4), at(5)]]);
+  const hitB = intersect(r, outgoing, at(3), at(4));
+  if (hitB) candidates.push([[r, hitB, at(4), at(5)], [at(1), at(2), at(3), hitB]]);
+  if (!candidates.length) return null;
+  const score = (parts) => Math.min(...parts.map((part) => Math.abs(signedFootprintArea(part))));
+  const best = candidates.sort((a, b) => score(b) - score(a))[0];
+  return best.sort((a, b) => Math.abs(signedFootprintArea(b)) - Math.abs(signedFootprintArea(a)));
+}
+
+function offsetPolyline(points, offsets, startNeighbour = null, endNeighbour = null) {
   return points.map((point, index) => {
-    const previous = points[Math.max(0, index - 1)];
-    const next = points[Math.min(points.length - 1, index + 1)];
+    const offset = Array.isArray(offsets) ? offsets[index] : offsets;
+    const previous = index === 0 ? startNeighbour ?? point : points[index - 1];
+    const next = index === points.length - 1 ? endNeighbour ?? point : points[index + 1];
     const before = point.clone().sub(previous).normalize();
     const after = next.clone().sub(point).normalize();
     if (before.lengthSq() === 0) before.copy(after);
@@ -566,6 +640,7 @@ export class GameWorld {
       .map((place) => ({ ...place, ...this.geoToLocal(place.lon, place.lat) }));
     this.buildContextAreaGrid(this.mapAreas);
     this.buildWayGrids(this.mapWays);
+    this.buildRoadNetwork(this.mapWays);
     this.wayGridsLocked = true;
     this.localFeatureCache = new WeakMap();
   }
@@ -662,7 +737,7 @@ export class GameWorld {
     const pieces = [];
     for (const feature of this.featuresNear(features, rect, 1)) {
       for (const run of splitPolylineToRect(feature.points, this.localFeature(feature).points, rect)) {
-        pieces.push({ ...feature, points: run.points });
+        pieces.push({ ...feature, points: run.points, pieceStart: run.start });
       }
     }
     return pieces;
@@ -750,6 +825,7 @@ export class GameWorld {
       const pois = tile.pois ?? [];
       this.addAreas(this.areasInRect(rect));
       this.addPaths(ways);
+      this.addJunctions();
       this.asDetail(() => this.addRoadCurbs(ways));
       this.asDetail(() => this.addRoadMarkings(ways, pois));
       this.addLineFeatures(
@@ -1002,6 +1078,7 @@ export class GameWorld {
   pointOverlapsDriveableRoad(point, extraWidth, {
     direction = null,
     ignoreWayId = null,
+    ignoreWayIds = null,
     curbMode = false,
     clearance = 0,
   } = {}) {
@@ -1012,6 +1089,7 @@ export class GameWorld {
     // for the overlap radii used here (road half width + a few metres at most).
     for (const segment of this.driveableRoadGrid.get(`${cellX}:${cellZ}`) ?? []) {
       if (ignoreWayId !== null && segment.wayId === ignoreWayId) continue;
+      if (ignoreWayIds?.includes(segment.wayId)) continue;
       const roadDirection = segment.direction;
       const parallel = direction && Math.abs(direction.x * roadDirection.x + direction.y * roadDirection.y) > 0.85;
       const roadHalfWidth = segment.width / 2;
@@ -1025,6 +1103,9 @@ export class GameWorld {
       const dz = segment.b.y - az;
       const lengthSquared = dx * dx + dz * dz;
       let t = lengthSquared === 0 ? 0 : ((point.x - ax) * dx + (point.y - az) * dz) / lengthSquared;
+      // A carriageway ends square at its last node: kerbs only hide beside the segment, so the
+      // end of a side road cannot reach across the road it joins (roundabouts, T-junctions).
+      if (curbMode && (t < -0.02 || t > 1.02)) continue;
       t = t < 0 ? 0 : t > 1 ? 1 : t;
       const ox = point.x - (ax + t * dx);
       const oz = point.y - (az + t * dz);
@@ -1036,7 +1117,7 @@ export class GameWorld {
   clipPolylineToDriveableRoads(points, extraWidth, options = {}) {
     const visiblePaths = [];
     let visiblePath = [];
-    const { excludeAreaKinds, ...roadOptions } = options;
+    const { excludeAreaKinds, skipJunctions = false, ...roadOptions } = options;
     const flush = () => {
       if (visiblePath.length > 1) visiblePaths.push(visiblePath);
       visiblePath = [];
@@ -1053,7 +1134,8 @@ export class GameWorld {
       for (let step = 0; step <= steps; step++) {
         const point = a.clone().lerp(b, step / steps);
         if ((excludeAreaKinds && this.isInsideContextArea(point, excludeAreaKinds)) ||
-          this.pointOverlapsDriveableRoad(point, extraWidth, { ...roadOptions, direction })) {
+          this.pointOverlapsDriveableRoad(point, extraWidth, { ...roadOptions, direction }) ||
+          (!skipJunctions && this.roadNetwork?.junctionAt(point.x, point.y, roadOptions.curbMode ? -0.6 : extraWidth))) {
           flush();
           continue;
         }
@@ -1117,8 +1199,50 @@ export class GameWorld {
     }
   }
 
+  buildRoadNetwork(ways) {
+    this.roadNetwork = buildRoadNetwork(
+      ways,
+      (lon, lat) => this.geoToLocal(lon, lat),
+      (type) => !NON_DRIVEABLE_WAY_TYPES.has(type)
+    );
+  }
+
+  /**
+   * How a driveable piece joins its neighbours: per-point carriageway widths (eased towards the
+   * width of the road it continues into) and the points just beyond each end, so the strip's
+   * end is mitred like an inner corner instead of being cut square.
+   */
+  roadJoin(way, points) {
+    const network = this.roadNetwork;
+    const own = way.width ?? 4;
+    if (!network || NON_DRIVEABLE_WAY_TYPES.has(way.type) || points.length < 2) {
+      return { widths: new Array(points.length).fill(own), before: null, after: null, continuedBy: [] };
+    }
+    const continuedBy = [];
+    const beyond = (endIndex, innerIndex) => {
+      const end = points[endIndex];
+      const inner = points[innerIndex];
+      const dx = inner.x - end.x;
+      const dz = inner.y - end.y;
+      const length = Math.hypot(dx, dz);
+      if (length < 1e-3) return null;
+      const arm = network.continuation(way.points[endIndex], { x: dx / length, z: dz / length });
+      if (arm && arm.way.id !== way.id) continuedBy.push(arm.way.id);
+      return arm ? new THREE.Vector2(arm.next.x, arm.next.z) : null;
+    };
+    return {
+      widths: network.widthProfile(way, points.length, way.pieceStart ?? 0),
+      before: beyond(0, 1),
+      after: beyond(points.length - 1, points.length - 2),
+      continuedBy,
+    };
+  }
+
   addPaths(ways) {
-    if (!this.wayGridsLocked) this.buildWayGrids(ways);
+    if (!this.wayGridsLocked) {
+      this.buildWayGrids(ways);
+      this.buildRoadNetwork(ways);
+    }
     const geometries = new Map();
 
     const offsetSidewalkFromRoad = (points, width, wayId) => points.map((point, index) => {
@@ -1233,7 +1357,7 @@ export class GameWorld {
         }
         flushRun();
       } else {
-        pathRuns.push({ points, raised: false, inContextArea: false });
+        pathRuns.push({ points, raised: false, inContextArea: false, join: this.roadJoin(way, points) });
       }
 
       for (const pathRun of pathRuns) {
@@ -1254,7 +1378,9 @@ export class GameWorld {
             visiblePath,
             width,
             pathRun.raised ? 0.25 : pathRun.inContextArea ? 0.16 : style.y,
-            pathRun.raised ? 0.08 : 0
+            pathRun.raised ? 0.08 : 0,
+            0.6,
+            pathRun.join ?? {}
           );
           if (geometry) geometries.get(geometryKey).parts.push(geometry);
         }
@@ -1282,6 +1408,55 @@ export class GameWorld {
     }
   }
 
+  /**
+   * Junction surfaces: each crossing is filled with one polygon in the colour of its most
+   * important road, with rounded corners, so the strips of the meeting roads no longer show
+   * their square ends, overlaps and colour seams.
+   */
+  addJunctions() {
+    const groups = new Map();
+    for (const junction of this.roadNetwork?.junctions ?? []) {
+      if (!this.isInTile(junction.x, junction.z)) continue;
+      const style = this.roadStyle(junction.top.type);
+      const color = ROAD_SURFACES[String(junction.top.surface ?? "").toLowerCase()] ?? style.color;
+      const contour = junction.outline.map((point) => new THREE.Vector2(point.x, point.z));
+      const triangles = THREE.ShapeUtils.triangulateShape(contour, []);
+      if (!triangles.length) continue;
+      const positions = [];
+      const uvs = [];
+      for (const point of contour) {
+        positions.push(point.x, style.y, point.y);
+        uvs.push(point.x / 5, point.y / 5);
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+      geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+      geometry.setIndex(triangles.flat());
+      geometry.computeVertexNormals();
+      const key = `${color}@${chunkKeyFor(junction.x, junction.z)}`;
+      if (!groups.has(key)) groups.set(key, { color, parts: [] });
+      groups.get(key).parts.push(geometry);
+    }
+    for (const { color, parts } of groups.values()) {
+      const geometry = mergeGeometries(parts, false);
+      for (const part of parts) part.dispose();
+      if (!geometry) continue;
+      const material = new THREE.MeshStandardMaterial({
+        color,
+        ...this.textureSet("road"),
+        roughness: 1,
+        side: THREE.DoubleSide,
+      });
+      material.normalScale.set(0.8, 0.8);
+      material.userData.shader = "wet";
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.receiveShadow = true;
+      // Above every road strip, below markings.
+      makeGroundLayer(mesh, GROUND_ORDER.road + ROAD_STYLES.major.rank + 0.5);
+      this.scene.add(mesh);
+    }
+  }
+
   addRoadCurbs(ways) {
     const geometries = new Map();
     const curbWidth = 0.14;
@@ -1294,10 +1469,18 @@ export class GameWorld {
         return new THREE.Vector2(local.x, local.z);
       });
       const style = this.roadStyle(way.type);
+      const join = this.roadJoin(way, points);
       for (const side of [-1, 1]) {
-        const edge = offsetPolyline(points, side * ((way.width ?? 4) / 2 + curbWidth / 2));
+        const edge = offsetPolyline(
+          points,
+          join.widths.map((width) => side * (width / 2 + curbWidth / 2)),
+          join.before,
+          join.after
+        );
         const visiblePaths = this.clipPolylineToDriveableRoads(edge, curbWidth / 2, {
           ignoreWayId: way.id,
+          // The road this one continues into is the same carriageway (e.g. roundabout pieces).
+          ignoreWayIds: join.continuedBy,
           curbMode: true,
           clearance: 0.25,
           excludeAreaKinds: OPEN_LANDSCAPE_AREA_KINDS,
@@ -1307,6 +1490,34 @@ export class GameWorld {
           if (!geometry) continue;
           const center = pointsCenter(visiblePath);
           const key = chunkKeyFor(center.x, center.z);
+          if (!geometries.has(key)) geometries.set(key, []);
+          geometries.get(key).push(geometry);
+        }
+      }
+    }
+
+    // Rounded kerbs around junction corners (the straight road kerbs stop where they begin).
+    for (const junction of this.roadNetwork?.junctions ?? []) {
+      if (!this.isInTile(junction.x, junction.z)) continue;
+      const style = this.roadStyle(junction.top.type);
+      for (const curb of junction.curbs) {
+        if (curb.ways.some((way) => ["motorway", "motorway_link"].includes(way.type) || (way.width ?? 4) > 18)) continue;
+        // A corner whose arc runs over another carriageway (median gaps of dual carriageways,
+        // neighbouring junctions) keeps only the parts that are really at the roadside.
+        const visiblePaths = this.clipPolylineToDriveableRoads(
+          curb.points.map((point) => new THREE.Vector2(point.x, point.z)),
+          curbWidth / 2,
+          {
+            ignoreWayIds: curb.ways.map((way) => way.id),
+            clearance: 0.1,
+            skipJunctions: true,
+            excludeAreaKinds: OPEN_LANDSCAPE_AREA_KINDS,
+          }
+        );
+        for (const visiblePath of visiblePaths) {
+          const geometry = this.makeRoadStrip(visiblePath, curbWidth, style.y + curbHeight, curbHeight);
+          if (!geometry) continue;
+          const key = chunkKeyFor(junction.x, junction.z);
           if (!geometries.has(key)) geometries.set(key, []);
           geometries.get(key).push(geometry);
         }
@@ -1599,21 +1810,28 @@ export class GameWorld {
     return { key: "path", ...ROAD_STYLES.path };
   }
 
-  makeRoadStrip(points, width, elevation = 0.1, curbHeight = 0, minWidth = 0.6) {
-    const clean = points.filter((point, index) =>
-      index === 0 || point.distanceToSquared(points[index - 1]) > 0.01
-    );
+  /**
+   * Flat strip (or a raised slab with side faces when `curbHeight` > 0) along a polyline.
+   * `widths` gives a width per input point (tapers), `before`/`after` the points beyond the
+   * ends so the end edges are mitred into the neighbouring strip.
+   */
+  makeRoadStrip(points, width, elevation = 0.1, curbHeight = 0, minWidth = 0.6, { widths = null, before: startNeighbour = null, after: endNeighbour = null } = {}) {
+    const kept = [];
+    points.forEach((point, index) => {
+      if (index === 0 || point.distanceToSquared(points[index - 1]) > 0.01) kept.push(index);
+    });
+    const clean = kept.map((index) => points[index]);
     if (clean.length < 2) return null;
     const vertices = [];
     const uvs = [];
     const indices = [];
-    const halfWidth = Math.max(width, minWidth) / 2;
     const vertexStride = curbHeight > 0 ? 4 : 2;
     let distanceAlong = 0;
     for (let i = 0; i < clean.length; i++) {
-      const previous = clean[Math.max(0, i - 1)];
+      const halfWidth = Math.max(widths ? widths[kept[i]] ?? width : width, minWidth) / 2;
+      const previous = i === 0 ? startNeighbour ?? clean[0] : clean[i - 1];
       const current = clean[i];
-      const next = clean[Math.min(clean.length - 1, i + 1)];
+      const next = i === clean.length - 1 ? endNeighbour ?? current : clean[i + 1];
       if (i > 0) distanceAlong += current.distanceTo(previous);
       const before = current.clone().sub(previous);
       const after = next.clone().sub(current);
@@ -1634,7 +1852,7 @@ export class GameWorld {
       vertices.push(current.x + offsetX, elevation, current.y + offsetZ);
       vertices.push(current.x - offsetX, elevation, current.y - offsetZ);
       const u = distanceAlong / 5;
-      const v = width / 5;
+      const v = (halfWidth * 2) / 5;
       uvs.push(u, 0, u, v);
       if (curbHeight > 0) {
         vertices.push(current.x + offsetX, elevation - curbHeight, current.y + offsetZ);
@@ -1821,13 +2039,15 @@ export class GameWorld {
       const chunkKey = chunkKeyFor(center.x, center.z);
       if (!chunks.has(chunkKey)) {
         chunks.set(chunkKey, {
-          buildings: [], roofs: [], gables: [], doors: [], chimneys: [], details: [],
+          buildings: [], roofs: [], gables: [], doors: [], chimneys: [], details: [], rooftop: [],
         });
       }
       const chunk = chunks.get(chunkKey);
       const kind = building.kind ?? "yes";
       const color = this.buildingColorVariant(building.color ?? 0xc0a68d, building.id ?? 1);
-      const geometry = this.buildWallGeometry(footprint, building, color, kind);
+      const id = building.id ?? 1;
+      const massing = this.buildingMassing(building, kind, footprint);
+      const geometry = this.buildWallGeometry(footprint, { ...building, parapet: massing.parapet }, color, kind);
       if (!geometry) continue;
       chunk.buildings.push(geometry);
 
@@ -1912,32 +2132,22 @@ export class GameWorld {
           });
         }
       }
-      const roofColor = this.buildingColorVariant(building.roofColor ?? 0x80695b, (building.id ?? 1) + 37);
-      const taggedRoofShape = String(building.roofShape ?? "").toLowerCase();
-      const roofIsFlat = ["flat", "skillion"].includes(taggedRoofShape);
-      const pitchedRoof = !roofIsFlat && !building.holes?.length &&
-        (["gabled", "half-hipped", "hipped", "pyramidal", "saltbox", "quadruple_saltbox"].includes(taggedRoofShape) ||
-          (["detached", "house", "residential", "yes", "terrace"].includes(kind) &&
-           building.height <= 9 && deterministicUnit((building.id ?? 1) + 67) > 0.38))
-        ? this.createPitchedRoof(
-            footprint,
-            building.height + 0.065,
-            1.1 + deterministicUnit((building.id ?? 1) + 71) * 1.1,
-            taggedRoofShape
-          )
-        : null;
+      const roofColor = this.buildingColorVariant(building.roofColor ?? 0x80695b, id + 37);
       const roofMaterial = String(building.roofMaterial ?? "").toLowerCase();
       const metalRoof = ["metal", "tin", "copper", "steel"].includes(roofMaterial);
       const tiledRoof = ["roof_tiles", "tile", "tiles", "clay", "slate"].includes(roofMaterial);
+      const pitchedRoof = massing.roofShape !== "flat" && !building.holes?.length
+        ? this.createCompoundRoof(footprint, building.height + 0.065, building.roofHeight ?? null, massing.roofShape, {
+            overhang: massing.overhang,
+            pitch: massing.pitch,
+          })
+        : null;
       if (pitchedRoof) {
-        setRoofStyle(pitchedRoof.roof, metalRoof ? 1 : 0);
+        setRoofStyle(pitchedRoof.roof, metalRoof || (massing.shed && !tiledRoof) ? 1 : 0);
         colorizeGeometry(pitchedRoof.roof, roofColor);
         colorizeGeometry(pitchedRoof.gables, color);
         chunk.roofs.push(pitchedRoof.roof);
-        if (!["hipped", "pyramidal", "quadruple_saltbox"].includes(taggedRoofShape) ||
-          deterministicUnit((building.id ?? 1) + 103) > 0.4) {
-          chunk.gables.push(pitchedRoof.gables);
-        }
+        chunk.gables.push(pitchedRoof.gables);
       } else {
         const roof = new THREE.ShapeGeometry(shape);
         roof.rotateX(Math.PI / 2);
@@ -1947,35 +2157,53 @@ export class GameWorld {
         chunk.roofs.push(roof);
       }
 
-      if (String(building.roofMaterial ?? "").toLowerCase() === "tar_paper" ||
-        String(building.roofShape ?? "").toLowerCase() === "flat") {
-        const seamColor = this.buildingColorVariant(building.roofColor ?? 0x756e64, (building.id ?? 1) + 91);
+      if (!pitchedRoof && (roofMaterial === "tar_paper" || massing.parapet > 0)) {
+        // Coping on top of the parapet / membrane seams along the edges.
+        const seamColor = massing.parapet > 0
+          ? this.buildingColorVariant(0xb9b5ab, id + 91)
+          : this.buildingColorVariant(building.roofColor ?? 0x756e64, id + 91);
         for (let edge = 0; edge < footprint.length; edge++) {
           const a = footprint[edge];
           const b = footprint[(edge + 1) % footprint.length];
           const dx = b.x - a.x;
           const dz = b.z - a.z;
           const length = Math.hypot(dx, dz);
-          if (length < 3) continue;
+          if (length < 1.5) continue;
           chunk.details.push({
-            size: [length, 0.018, 0.035],
-            position: [(a.x + b.x) / 2, building.height + 0.075, (a.z + b.z) / 2],
+            size: [length + 0.12, massing.parapet > 0 ? 0.07 : 0.018, massing.parapet > 0 ? 0.3 : 0.035],
+            position: [(a.x + b.x) / 2, building.height + massing.parapet + 0.065, (a.z + b.z) / 2],
             angle: -Math.atan2(dz, dx),
             color: seamColor,
           });
         }
       }
+      if (!pitchedRoof) this.addRooftopStructures(chunk.rooftop, footprint, building, massing, color);
+      if (massing.balconies) this.addBalconies(chunk.details, footprint, building, kind, color);
 
-      if (RESIDENTIAL_KINDS.has(kind) &&
-        building.height >= 4.5 && deterministicUnit(building.id ?? 1) > 0.58) {
-        const chimneyHeight = 0.55 + deterministicUnit((building.id ?? 1) + 41) * 0.55;
-        if (pointInPolygon(center.x, center.z, footprint)) {
+      if (RESIDENTIAL_KINDS.has(kind) && building.height >= 4.5 && deterministicUnit(id) > 0.5 &&
+        pitchedRoof?.shape !== "skillion") {
+        const chimneyHeight = 0.55 + deterministicUnit(id + 41) * 0.55;
+        const color = [0x9a5545, 0x795b50, 0xa66c52][Math.floor(deterministicUnit(id + 53) * 3)];
+        if (pitchedRoof) {
+          // Through the roof next to the ridge, a quarter of the way along it.
+          const t = deterministicUnit(id + 59) < 0.5 ? 0.28 : 0.72;
+          const [ax, , az] = pitchedRoof.ridge.a;
+          const [bx, , bz] = pitchedRoof.ridge.b;
+          const total = chimneyHeight + 0.9;
+          chunk.chimneys.push({
+            x: ax + (bx - ax) * t,
+            y: pitchedRoof.ridgeY - 0.9 + total / 2,
+            z: az + (bz - az) * t,
+            height: total,
+            color,
+          });
+        } else if (pointInPolygon(center.x, center.z, footprint)) {
           chunk.chimneys.push({
             x: center.x,
-            y: building.height + 0.065 + chimneyHeight / 2,
+            y: building.height + massing.parapet + 0.065 + chimneyHeight / 2,
             z: center.z,
             height: chimneyHeight,
-            color: [0x9a5545, 0x795b50, 0xa66c52][Math.floor(deterministicUnit((building.id ?? 1) + 53) * 3)],
+            color,
           });
         }
       }
@@ -2046,11 +2274,192 @@ export class GameWorld {
         }
       }
 
+      // Roof housings are large enough to stay visible from afar (not a near-only detail).
+      if (chunk.rooftop.length) this.addBuildingDetails(chunk.rooftop);
       this.asDetail(() => {
         if (chunk.doors.length) this.addBuildingDoors(chunk.doors);
         if (chunk.chimneys.length) this.addChimneys(chunk.chimneys);
         if (chunk.details.length) this.addBuildingDetails(chunk.details);
       });
+    }
+  }
+
+  /**
+   * Massing of one building: roof shape (from roof:shape, otherwise a deterministic choice
+   * that suits the building type and size), pitch, eave overhang, parapet height on flat roofs
+   * and whether the facade gets balconies.
+   */
+  buildingMassing(building, kind, footprint) {
+    const id = building.id ?? 1;
+    const rand = (salt) => deterministicUnit(id + salt);
+    const tagged = String(building.roofShape ?? "").toLowerCase();
+    const height = building.height;
+    const area = Math.abs(signedFootprintArea(footprint));
+    const house = HOUSE_KINDS.has(kind) || (["yes", "residential"].includes(kind) && height <= 10 && area < 260);
+    const shed = SHED_KINDS.has(kind);
+    const farm = ["barn", "farm_auxiliary", "stable", "cowshed"].includes(kind);
+    const sacral = ["church", "chapel"].includes(kind);
+    let roofShape = tagged === "round" || tagged === "dome" || tagged === "onion" ? "flat" : tagged;
+    if (!roofShape) {
+      const r = rand(67);
+      if (house) {
+        roofShape = r < 0.38 ? "gabled" : r < 0.64 ? "hipped" : r < 0.76 ? "half-hipped" : r < 0.84 ? "pyramidal" : r < 0.9 ? "saltbox" : "flat";
+      } else if (shed) {
+        roofShape = r < 0.45 ? "skillion" : r < 0.75 ? "gabled" : "flat";
+      } else if (farm || sacral) {
+        roofShape = r < 0.8 ? "gabled" : "half-hipped";
+      } else if (["school", "kindergarten", "public", "civic", "townhall"].includes(kind) && height <= 13) {
+        roofShape = r < 0.45 ? "hipped" : r < 0.7 ? "gabled" : "flat";
+      } else if (["retail", "commercial", "supermarket", "warehouse", "industrial"].includes(kind) && r < 0.25) {
+        roofShape = "gabled"; // low-pitched hall roof
+      } else {
+        roofShape = "flat";
+      }
+    }
+    const pitch = house
+      ? THREE.MathUtils.degToRad(32 + rand(71) * 14)
+      : shed ? THREE.MathUtils.degToRad(12 + rand(71) * 16)
+        : farm || sacral ? THREE.MathUtils.degToRad(38 + rand(71) * 10)
+          : THREE.MathUtils.degToRad(14 + rand(71) * 14);
+    const overhang = house ? 0.35 + rand(73) * 0.3 : shed ? 0.15 + rand(73) * 0.15 : 0.25 + rand(73) * 0.2;
+    const parapet = roofShape === "flat" && !house && !shed && height >= 5.5
+      ? (height >= 12 ? 0.6 : 0.4) + rand(79) * 0.5
+      : 0;
+    const balconies = (kind === "apartments" || (["residential", "yes", "dormitory"].includes(kind) && !house)) &&
+      height >= 8.5 && rand(201) < 0.7;
+    return { roofShape, pitch, overhang, parapet, balconies, house, shed };
+  }
+
+  /** Oriented frame of a footprint: axis along the longest wall, box size and centre. */
+  footprintFrame(footprint) {
+    let axis = null;
+    for (let index = 0; index < footprint.length; index++) {
+      const a = footprint[index];
+      const b = footprint[(index + 1) % footprint.length];
+      const edge = new THREE.Vector2(b.x - a.x, b.z - a.z);
+      if (!axis || edge.lengthSq() > axis.lengthSq()) axis = edge;
+    }
+    axis.normalize();
+    const across = new THREE.Vector2(-axis.y, axis.x);
+    const us = footprint.map((point) => point.x * axis.x + point.z * axis.y);
+    const vs = footprint.map((point) => point.x * across.x + point.z * across.y);
+    const midU = (Math.min(...us) + Math.max(...us)) / 2;
+    const midV = (Math.min(...vs) + Math.max(...vs)) / 2;
+    return {
+      axis,
+      across,
+      length: Math.max(...us) - Math.min(...us),
+      width: Math.max(...vs) - Math.min(...vs),
+      at: (u, v) => ({
+        x: axis.x * (midU + u) + across.x * (midV + v),
+        z: axis.y * (midU + u) + across.y * (midV + v),
+      }),
+      angle: -Math.atan2(axis.y, axis.x),
+    };
+  }
+
+  /** Stair/lift housings, vents and AC units on larger flat roofs. */
+  addRooftopStructures(target, footprint, building, massing, facadeColor) {
+    const area = Math.abs(signedFootprintArea(footprint));
+    if (area < 140 || building.height < 5.5 || massing.shed || massing.house) return;
+    const id = building.id ?? 1;
+    const rand = (salt) => deterministicUnit(id + salt);
+    const frame = this.footprintFrame(footprint);
+    const roofY = building.height + 0.065;
+    const fits = (point, margin) => [[margin, 0], [-margin, 0], [0, margin], [0, -margin], [0, 0]]
+      .every(([du, dv]) => pointInPolygon(
+        point.x + frame.axis.x * du + frame.across.x * dv,
+        point.z + frame.axis.y * du + frame.across.y * dv,
+        footprint
+      ));
+    // One housing per ~600 m² of roof (stairwells of a block), up to four.
+    const housings = Math.min(4, Math.max(building.height >= 9 ? 1 : 0, Math.round(area / 600)));
+    for (let index = 0; index < housings; index++) {
+      const u = housings === 1
+        ? (rand(301) - 0.5) * frame.length * 0.4
+        : (index / (housings - 1) - 0.5) * frame.length * 0.7;
+      const sizeU = 2.6 + rand(303 + index) * 1.6;
+      const sizeV = 2.4 + rand(305 + index) * 1.0;
+      const tall = 2.3 + rand(307 + index) * 0.6;
+      const position = frame.at(u, (rand(309 + index) - 0.5) * Math.max(0, frame.width - sizeV - 2) * 0.5);
+      if (!fits(position, Math.max(sizeU, sizeV) * 0.7)) continue;
+      target.push({
+        size: [sizeU, tall, sizeV],
+        position: [position.x, roofY + tall / 2, position.z],
+        angle: frame.angle,
+        color: this.buildingColorVariant(facadeColor, id + 311 + index),
+      });
+    }
+    // Vents and AC units.
+    const small = 1 + Math.floor(rand(321) * Math.min(6, area / 120));
+    for (let index = 0; index < small; index++) {
+      const position = frame.at((rand(331 + index) - 0.5) * frame.length * 0.8, (rand(341 + index) - 0.5) * frame.width * 0.7);
+      if (!fits(position, 1.2)) continue;
+      const ac = rand(351 + index) < 0.5;
+      const size = ac ? [1.1, 0.75, 0.8] : [0.6, 0.9 + rand(361 + index) * 0.6, 0.6];
+      target.push({
+        size,
+        position: [position.x, roofY + size[1] / 2, position.z],
+        angle: frame.angle + (ac ? 0 : rand(371 + index)),
+        color: ac ? 0xb9bcbd : 0x7d8183,
+      });
+    }
+  }
+
+  /**
+   * Balconies on the long walls of apartment blocks, one per window column (or every other
+   * column) and storey above the ground floor — aligned with the windows the facade shader draws.
+   */
+  addBalconies(target, footprint, building, kind, facadeColor) {
+    const id = building.id ?? 1;
+    const rand = (salt) => deterministicUnit(id + salt);
+    const winding = Math.sign(signedFootprintArea(footprint)) || 1;
+    const spacing = building.windowSpacing ?? (kind === "apartments" || kind === "office" ? 3.2 : 4.4);
+    const windowHeight = building.windowHeight ?? 1.1;
+    const floors = THREE.MathUtils.clamp(Math.floor(building.height / 3.1), 1, 10);
+    const everyOther = rand(211) < 0.45;
+    const depth = 0.9 + rand(213) * 0.5;
+    const railingColor = [0x4a4f52, this.buildingColorVariant(facadeColor, id + 217), 0xd8d4c9, 0x6f7f86][Math.floor(rand(219) * 4)];
+    const slabColor = 0xbab6ac;
+    const edges = footprint.map((a, index) => {
+      const b = footprint[(index + 1) % footprint.length];
+      return { a, b, length: Math.hypot(b.x - a.x, b.z - a.z) };
+    }).filter((edge) => edge.length >= 9).sort((x, y) => y.length - x.length).slice(0, rand(223) < 0.5 ? 1 : 2);
+    let count = 0;
+    for (const { a, b, length } of edges) {
+      const dirX = (b.x - a.x) / length;
+      const dirZ = (b.z - a.z) / length;
+      const outX = winding * dirZ;
+      const outZ = winding * -dirX;
+      const angle = -Math.atan2(dirZ, dirX);
+      const columns = Math.max(1, Math.floor((length - 2) / spacing));
+      const step = length / (columns + 1);
+      const width = Math.min(step * 0.85, 1.0 + 1.6);
+      for (let column = 1; column <= columns; column++) {
+        if (everyOther && column % 2 === 0) continue;
+        for (let storey = 1; storey < floors; storey++) {
+          const middle = 1.65 + storey * 3.1;
+          if (middle + windowHeight / 2 >= building.height - 0.25 || count > 80) continue;
+          count++;
+          const floorY = storey * 3.1 + 0.2;
+          const cx = a.x + dirX * column * step;
+          const cz = a.z + dirZ * column * step;
+          const at = (out) => [cx + outX * out, cz + outZ * out];
+          const [sx, sz] = at(depth / 2);
+          target.push({ size: [width, 0.16, depth], position: [sx, floorY, sz], angle, color: slabColor });
+          const [fx, fz] = at(depth - 0.03);
+          target.push({ size: [width, 1.0, 0.06], position: [fx, floorY + 0.58, fz], angle, color: railingColor });
+          for (const side of [-1, 1]) {
+            const [px, pz] = at(depth / 2);
+            target.push({
+              size: [0.06, 1.0, depth],
+              position: [px + dirX * side * (width / 2 - 0.03), floorY + 0.58, pz + dirZ * side * (width / 2 - 0.03)],
+              angle,
+              color: railingColor,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -2081,7 +2490,14 @@ export class GameWorld {
     this.scene.add(mesh);
   }
 
-  createPitchedRoof(footprint, eaveY, ridgeHeight, roofShape = "gabled") {
+  /**
+   * Pitched roof fitted to the footprint's oriented bounding box (axis along the longest wall).
+   * Shapes: gabled, hipped, half-hipped, pyramidal, skillion (mono-pitch), saltbox. `overhang`
+   * extends the eaves and verges past the walls. Returns the roof planes, the wall-coloured
+   * gable/side walls, the ridge height and the ridge line (for chimneys and dormers), or null
+   * when the footprint is not close enough to a rectangle.
+   */
+  createPitchedRoof(footprint, eaveY, ridgeHeight, roofShape = "gabled", { overhang = 0, pitch = 0.6 } = {}) {
     let longestEdge = null;
     for (let index = 0; index < footprint.length; index++) {
       const start = footprint[index];
@@ -2089,7 +2505,7 @@ export class GameWorld {
       const edge = new THREE.Vector2(end.x - start.x, end.z - start.z);
       if (!longestEdge || edge.lengthSq() > longestEdge.lengthSq()) longestEdge = edge;
     }
-    if (!longestEdge || longestEdge.length() < 5) return null;
+    if (!longestEdge || longestEdge.length() < 4) return null;
 
     const axisU = longestEdge.normalize();
     const axisV = new THREE.Vector2(-axisU.y, axisU.x);
@@ -2097,69 +2513,184 @@ export class GameWorld {
       u: point.x * axisU.x + point.z * axisU.y,
       v: point.x * axisV.x + point.z * axisV.y,
     }));
-    const minU = Math.min(...projected.map((point) => point.u));
-    const maxU = Math.max(...projected.map((point) => point.u));
-    const minV = Math.min(...projected.map((point) => point.v));
-    const maxV = Math.max(...projected.map((point) => point.v));
+    let minU = Math.min(...projected.map((point) => point.u));
+    let maxU = Math.max(...projected.map((point) => point.u));
+    let minV = Math.min(...projected.map((point) => point.v));
+    let maxV = Math.max(...projected.map((point) => point.v));
+    // The ridge runs along the longer side of the box.
+    let swapped = false;
+    if (maxV - minV > maxU - minU) {
+      swapped = true;
+      [minU, maxU, minV, maxV] = [-maxV, -minV, minU, maxU];
+    }
     const length = maxU - minU;
     const width = maxV - minV;
-    const rectangleArea = length * width;
-    const polygonArea = Math.abs(footprint.reduce((sum, point, index) => {
-      const next = footprint[(index + 1) % footprint.length];
-      return sum + point.x * next.z - next.x * point.z;
-    }, 0)) / 2;
-    if (length < 5 || length > 24 || width < 4 || width > 16 ||
-      polygonArea / rectangleArea < 0.72) return null;
+    const polygonArea = Math.abs(signedFootprintArea(footprint));
+    if (length < 4 || length > 34 || width < 3.5 || width > 18 || polygonArea / (length * width) < 0.72) return null;
 
+    let shape = ["gabled", "hipped", "half-hipped", "pyramidal", "skillion", "saltbox"].includes(roofShape)
+      ? roofShape
+      : roofShape === "quadruple_saltbox" ? "hipped" : "gabled";
+    const toVertex = (u, v, y) => {
+      const [pu, pv] = swapped ? [v, -u] : [u, v];
+      return [axisU.x * pu + axisV.x * pv, y, axisU.y * pu + axisV.y * pv];
+    };
+    if (shape === "pyramidal" && length > width * 1.4) shape = "hipped";
+    const halfWidth = width / 2;
     const middleV = (minV + maxV) / 2;
-    const shapeHeight = roofShape === "pyramidal"
-      ? ridgeHeight * 0.9
-      : roofShape === "saltbox" || roofShape === "quadruple_saltbox"
-        ? ridgeHeight * 1.18
-        : roofShape === "half-hipped"
-          ? ridgeHeight * 0.78
-          : ridgeHeight;
-    const ridgeY = eaveY + shapeHeight;
-    const toVertex = (u, v, y) => [
-      axisU.x * u + axisV.x * v,
-      y,
-      axisU.y * u + axisV.y * v,
-    ];
-    const roofPositions = [];
-    const gablePositions = [];
-    const triangle = (target, a, b, c) => target.push(...a, ...b, ...c);
-    const lowA = toVertex(minU, minV, eaveY);
-    const lowB = toVertex(maxU, minV, eaveY);
-    const ridgeA = toVertex(minU, middleV, ridgeY);
-    const ridgeB = toVertex(maxU, middleV, ridgeY);
-    const highA = toVertex(minU, maxV, eaveY);
-    const highB = toVertex(maxU, maxV, eaveY);
-    triangle(roofPositions, lowA, lowB, ridgeB);
-    triangle(roofPositions, lowA, ridgeB, ridgeA);
-    triangle(roofPositions, ridgeA, ridgeB, highB);
-    triangle(roofPositions, ridgeA, highB, highA);
-    triangle(gablePositions, lowA, ridgeA, highA);
-    triangle(gablePositions, highB, ridgeB, lowB);
+    // Without a tagged roof height the pitch decides it (capped, so wide halls stay low).
+    const run = shape === "skillion" ? width : halfWidth;
+    const height = ridgeHeight ?? THREE.MathUtils.clamp(Math.tan(pitch) * run, 0.6, 6.5);
+    const ridgeY = eaveY + height;
+    const slope = height / (shape === "skillion" ? width : halfWidth);
+    const o = overhang;
+    const eaveDrop = o * slope;
+    const roofTriangles = [];
+    const wallTriangles = [];
+    const roofTri = (a, b, c) => roofTriangles.push([a, b, c]);
+    const quad = (target, a, b, c, d) => target.push([a, b, c], [a, c, d]);
 
-    const roof = new THREE.BufferGeometry();
-    roof.setAttribute("position", new THREE.Float32BufferAttribute(roofPositions, 3));
-    const roofUvs = [];
-    for (let index = 0; index < roofPositions.length; index += 3) {
-      const x = roofPositions[index];
-      const y = roofPositions[index + 1];
-      const z = roofPositions[index + 2];
-      const across = Math.abs(x * axisV.x + z * axisV.y - middleV);
-      roofUvs.push(x * axisU.x + z * axisU.y, Math.hypot(across, ridgeY - y));
+    // Eave corners (with overhang, slightly lower) and wall corners.
+    const e = (u, v) => toVertex(u, v, eaveY - eaveDrop);
+    const w = (u, v, y = eaveY) => toVertex(u, v, y);
+    const u0 = minU - o;
+    const u1 = maxU + o;
+    const v0 = minV - o;
+    const v1 = maxV + o;
+    let ridge;
+
+    if (shape === "skillion") {
+      // One plane rising from the minV side to the maxV side.
+      const low = toVertex(u0, v0, eaveY - eaveDrop);
+      const lowB = toVertex(u1, v0, eaveY - eaveDrop);
+      const highB = toVertex(u1, v1, ridgeY + o * slope);
+      const high = toVertex(u0, v1, ridgeY + o * slope);
+      quad(roofTriangles, low, lowB, highB, high);
+      wallTriangles.push([w(minU, minV), w(minU, maxV), w(minU, maxV, ridgeY)]);
+      wallTriangles.push([w(maxU, maxV), w(maxU, minV), w(maxU, maxV, ridgeY)]);
+      quad(wallTriangles, w(minU, maxV), w(maxU, maxV), w(maxU, maxV, ridgeY), w(minU, maxV, ridgeY));
+      ridge = { a: toVertex(minU, maxV, ridgeY), b: toVertex(maxU, maxV, ridgeY) };
+    } else if (shape === "gabled" || shape === "saltbox") {
+      // Saltbox: the ridge sits off-centre, one long and one short slope.
+      const ridgeV = shape === "saltbox" ? minV + width * 0.62 : middleV;
+      const r0 = toVertex(u0, ridgeV, ridgeY);
+      const r1 = toVertex(u1, ridgeV, ridgeY);
+      const dropFront = o * height / (ridgeV - minV);
+      const dropBack = o * height / (maxV - ridgeV);
+      quad(roofTriangles, toVertex(u0, v0, eaveY - dropFront), toVertex(u1, v0, eaveY - dropFront), r1, r0);
+      quad(roofTriangles, r0, r1, toVertex(u1, v1, eaveY - dropBack), toVertex(u0, v1, eaveY - dropBack));
+      wallTriangles.push([w(minU, minV), w(minU, ridgeV, ridgeY), w(minU, maxV)]);
+      wallTriangles.push([w(maxU, maxV), w(maxU, ridgeV, ridgeY), w(maxU, minV)]);
+      ridge = { a: toVertex(minU, ridgeV, ridgeY), b: toVertex(maxU, ridgeV, ridgeY) };
+    } else {
+      // Hipped family: equal slopes on all sides; pyramidal = ridge shrunk to a point.
+      const knee = shape === "half-hipped" ? 0.6 : 0; // share of the height built as a gable
+      const hipRun = halfWidth * (1 - knee);
+      const inset = shape === "pyramidal" ? length / 2 : Math.min(hipRun, length / 2);
+      const pyramidSlope = shape === "pyramidal" ? height / Math.min(length / 2, halfWidth) : slope;
+      const r0 = toVertex(minU + inset, middleV, ridgeY);
+      const r1 = toVertex(maxU - inset, middleV, ridgeY);
+      const drop = o * pyramidSlope;
+      const corner = (u, v) => toVertex(u, v, eaveY - drop);
+      if (knee > 0) {
+        const kneeY = eaveY + height * knee;
+        const kv0 = middleV - hipRun;
+        const kv1 = middleV + hipRun;
+        const ka0 = toVertex(minU, kv0, kneeY);
+        const ka1 = toVertex(minU, kv1, kneeY);
+        const kb0 = toVertex(maxU, kv0, kneeY);
+        const kb1 = toVertex(maxU, kv1, kneeY);
+        // Long sides: eave → knee line → ridge.
+        quad(roofTriangles, corner(u0, v0), corner(u1, v0), kb0, ka0);
+        quad(roofTriangles, ka0, kb0, r1, r0);
+        quad(roofTriangles, kb1, corner(u1, v1), corner(u0, v1), ka1);
+        quad(roofTriangles, r0, r1, kb1, ka1);
+        // Small hips above the gables.
+        roofTri(ka1, ka0, r0);
+        roofTri(kb0, kb1, r1);
+        quad(wallTriangles, w(minU, maxV), w(minU, minV), w(minU, kv0, kneeY), w(minU, kv1, kneeY));
+        quad(wallTriangles, w(maxU, minV), w(maxU, maxV), w(maxU, kv1, kneeY), w(maxU, kv0, kneeY));
+      } else {
+        quad(roofTriangles, corner(u0, v0), corner(u1, v0), r1, r0);
+        quad(roofTriangles, r0, r1, corner(u1, v1), corner(u0, v1));
+        roofTri(corner(u0, v1), corner(u0, v0), r0);
+        roofTri(corner(u1, v0), corner(u1, v1), r1);
+      }
+      ridge = { a: r0, b: r1 };
     }
-    roof.setAttribute("uv", new THREE.Float32BufferAttribute(roofUvs, 2));
-    roof.setIndex(Array.from({ length: roofPositions.length / 3 }, (_, index) => index));
-    roof.computeVertexNormals();
+
+    const roof = this.roofGeometry(roofTriangles);
+    const gablePositions = wallTriangles.flat(2);
     const gables = new THREE.BufferGeometry();
     gables.setAttribute("position", new THREE.Float32BufferAttribute(gablePositions, 3));
     gables.setAttribute("uv", this.buildingUvAttribute(gablePositions));
     gables.setIndex(Array.from({ length: gablePositions.length / 3 }, (_, index) => index));
     gables.computeVertexNormals();
-    return { roof, gables };
+    return { roof, gables, ridgeY, ridge, shape };
+  }
+
+  /**
+   * Pitched roof for near-rectangular footprints, and for L-shaped ones two crossing roofs over
+   * the two rectangles the footprint splits into at its inner corner (like real cross gables).
+   */
+  createCompoundRoof(footprint, eaveY, ridgeHeight, roofShape, options) {
+    const outline = simplifyFootprint(footprint);
+    const area = Math.abs(signedFootprintArea(outline));
+    const frame = this.footprintFrame(outline);
+    if (outline.length === 4 || area / (frame.length * frame.width) >= 0.86) {
+      return this.createPitchedRoof(outline, eaveY, ridgeHeight, roofShape, options);
+    }
+    const parts = splitLShape(outline);
+    if (!parts) return null;
+    const roofs = parts.map((part) => this.createPitchedRoof(part, eaveY, ridgeHeight,
+      roofShape === "skillion" || roofShape === "saltbox" ? "gabled" : roofShape, options));
+    if (roofs.some((roof) => !roof)) return null;
+    const main = roofs[0].ridgeY >= roofs[1].ridgeY ? roofs[0] : roofs[1];
+    const roof = mergeGeometries(roofs.map((entry) => entry.roof), false);
+    const gables = mergeGeometries(roofs.map((entry) => entry.gables), false);
+    for (const entry of roofs) {
+      entry.roof.dispose();
+      entry.gables.dispose();
+    }
+    return { roof, gables, ridgeY: main.ridgeY, ridge: main.ridge, shape: main.shape };
+  }
+
+  /**
+   * Roof planes from triangles, wound to face up, with UVs that follow each plane: u along the
+   * eave, v down the slope (so tiles and seams run the right way on hips too).
+   */
+  roofGeometry(triangles) {
+    const positions = [];
+    const uvs = [];
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const c = new THREE.Vector3();
+    const normal = new THREE.Vector3();
+    for (const triangle of triangles) {
+      a.fromArray(triangle[0]);
+      b.fromArray(triangle[1]);
+      c.fromArray(triangle[2]);
+      normal.subVectors(c, b).cross(new THREE.Vector3().subVectors(a, b)).normalize();
+      let ordered = triangle;
+      if (normal.y < 0) {
+        ordered = [triangle[0], triangle[2], triangle[1]];
+        normal.negate();
+      }
+      const horizontal = Math.hypot(normal.x, normal.z);
+      const downX = horizontal > 1e-4 ? normal.x / horizontal : 0;
+      const downZ = horizontal > 1e-4 ? normal.z / horizontal : 1;
+      const stretch = 1 / Math.max(normal.y, 0.2);
+      for (const [x, y, z] of ordered) {
+        positions.push(x, y, z);
+        uvs.push(-downZ * x + downX * z, (downX * x + downZ * z) * stretch);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+    geometry.setIndex(Array.from({ length: positions.length / 3 }, (_, index) => index));
+    geometry.computeVertexNormals();
+    return geometry;
   }
 
   buildingUvAttribute(positions) {
@@ -3516,7 +4047,8 @@ export class GameWorld {
     const rings = [footprint, ...holes];
     const height = building.height;
     const base = 0.03;
-    const top = height + 0.03;
+    // A parapet raises the walls above the flat roof; windows still follow `height`.
+    const top = height + 0.03 + (building.parapet ?? 0);
     const material = String(building.buildingMaterial ?? "").toLowerCase();
     const style = material === "brick"
       ? 1

@@ -120,21 +120,43 @@ export function parseMaxspeed(value) {
   return Math.round(match[2] ? speed * 1.609 : speed);
 }
 
+// Typical lane widths on Polish roads (WT for public roads): wider on higher classes.
+const LANE_WIDTHS = {
+  motorway: 3.75, trunk: 3.5, primary: 3.5, secondary: 3.25, tertiary: 3.0,
+  unclassified: 2.75, residential: 2.75, living_street: 2.5, road: 2.75, service: 2.5, track: 2.75,
+};
+// Carriageway widths when neither width nor lanes is tagged (two-way, edge strips included).
+const DEFAULT_WIDTHS = {
+  motorway: 11.5, trunk: 10, primary: 7.5, secondary: 7, tertiary: 6.5,
+  unclassified: 5, residential: 5.5, living_street: 4.5, road: 5, service: 3.5,
+  track: 3, pedestrian: 5, footway: 1.8, cycleway: 2, path: 1.8, steps: 1.8, bridleway: 2,
+};
+const SERVICE_WIDTHS = { driveway: 3, parking_aisle: 5.5, alley: 3.5, "drive-through": 3.5, emergency_access: 3.5 };
+
+/**
+ * Carriageway width in metres: the `width` tag, otherwise lanes × the lane width of the road
+ * class plus edge strips, otherwise a class default (one-way links and driveways narrower).
+ */
 export function wayWidth(tags) {
-  const taggedWidth = parseNumber(tags.width);
+  const taggedWidth = parseNumber(tags["width:carriageway"]) ?? parseNumber(tags.width);
   if (taggedWidth !== null && taggedWidth > 0) return Math.min(taggedWidth, 40);
+  const highway = String(tags.highway ?? "");
+  const base = highway.replace(/_link$/, "");
+  const laneWidth = LANE_WIDTHS[base];
   const lanes = parseNumber(tags.lanes);
-  if (lanes !== null && lanes > 0 && tags.highway !== "footway") {
-    return Math.min(lanes * 3.2, 24);
+  const oneway = tags.oneway === "yes" || tags.oneway === "1" || tags.oneway === "-1" || tags.junction === "roundabout";
+  if (laneWidth && lanes !== null && lanes > 0) {
+    const edges = ["motorway", "trunk", "primary"].includes(base) ? 1 : 0.5;
+    // A two-way road tagged with one lane is a single-track road where cars still pass.
+    const width = lanes * laneWidth + edges + (lanes === 1 && !oneway ? 0.75 : 0);
+    return Math.min(Math.round(width * 10) / 10, 24);
   }
-  return ({
-    motorway: 13, motorway_link: 8, trunk: 11, trunk_link: 8,
-    primary: 9, primary_link: 7, secondary: 8, secondary_link: 7,
-    tertiary: 7, tertiary_link: 6, residential: 6.5,
-    living_street: 5.5, unclassified: 5.5, service: 4.5,
-    track: 3.5, pedestrian: 5, footway: 1.8, cycleway: 2,
-    path: 1.8, steps: 1.8, bridleway: 2,
-  })[tags.highway] ?? 4;
+  if (base === "service" && SERVICE_WIDTHS[tags.service]) return SERVICE_WIDTHS[tags.service];
+  if (laneWidth && (oneway || highway.endsWith("_link"))) {
+    // One lane plus edge strips; roundabouts get a wider lane for long vehicles.
+    return Math.round((laneWidth + (tags.junction === "roundabout" ? 2 : 1)) * 10) / 10;
+  }
+  return DEFAULT_WIDTHS[base] ?? 4;
 }
 
 export function areaKind(tags) {

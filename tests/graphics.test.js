@@ -73,3 +73,49 @@ test("material shader names survive the trip from the worker", async () => {
   applyMaterialShader(mesh.material);
   assert.equal(mesh.material.onBeforeCompile, hook);
 });
+
+test("an L-shaped footprint splits at its inner corner into two rectangles", async () => {
+  const { splitLShape, simplifyFootprint } = await import("../client/world.js");
+  for (const ring of [
+    [{ x: 0, z: 0 }, { x: 10, z: 0 }, { x: 10, z: 4 }, { x: 4, z: 4 }, { x: 4, z: 10 }, { x: 0, z: 10 }],
+    [{ x: 0, z: 10 }, { x: 4, z: 10 }, { x: 4, z: 4 }, { x: 10, z: 4 }, { x: 10, z: 0 }, { x: 0, z: 0 }],
+  ]) {
+    const parts = splitLShape(ring);
+    assert.equal(parts.length, 2);
+    const areas = parts.map((part) => Math.abs(part.reduce((sum, point, index) => {
+      const next = part[(index + 1) % part.length];
+      return sum + point.x * next.z - next.x * point.z;
+    }, 0)) / 2);
+    assert.equal(areas[0] + areas[1], 64);
+    assert.ok(areas[0] >= areas[1]);
+  }
+  // Collinear points along a wall are dropped.
+  const square = simplifyFootprint([{ x: 0, z: 0 }, { x: 5, z: 0 }, { x: 10, z: 0 }, { x: 10, z: 10 }, { x: 0, z: 10 }]);
+  assert.equal(square.length, 4);
+});
+
+test("every roof shape builds upward-facing planes over the footprint with an overhang", () => {
+  const world = new GameWorld(null, null, {});
+  const footprint = [{ x: 0, z: 0 }, { x: 12, z: 0 }, { x: 12, z: 8 }, { x: 0, z: 8 }];
+  for (const shape of ["gabled", "hipped", "half-hipped", "pyramidal", "skillion", "saltbox"]) {
+    const roof = world.createPitchedRoof(footprint, 6, null, shape, { overhang: 0.4, pitch: 0.7 });
+    assert.ok(roof, shape);
+    const position = roof.roof.attributes.position;
+    const normal = roof.roof.attributes.normal;
+    let minX = Infinity;
+    let maxY = -Infinity;
+    for (let index = 0; index < position.count; index++) {
+      assert.ok(normal.getY(index) > 0, `${shape}: roof plane faces down`);
+      minX = Math.min(minX, position.getX(index));
+      maxY = Math.max(maxY, position.getY(index));
+    }
+    assert.ok(minX < -0.3, `${shape}: no overhang`);
+    assert.ok(Math.abs(maxY - roof.ridgeY) < 0.5 && roof.ridgeY > 7, shape);
+    if (shape === "hipped" || shape === "pyramidal") assert.equal(roof.gables.attributes.position.count, 0);
+  }
+  const lShape = world.createCompoundRoof(
+    [{ x: 0, z: 0 }, { x: 12, z: 0 }, { x: 12, z: 5 }, { x: 5, z: 5 }, { x: 5, z: 12 }, { x: 0, z: 12 }],
+    6, null, "gabled", { overhang: 0.3, pitch: 0.7 }
+  );
+  assert.ok(lShape?.roof.attributes.position.count > 0);
+});
