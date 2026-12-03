@@ -209,7 +209,8 @@ na pasie 12 m przy krawędzi). Dla węzła w Tychach: `terrain.bin` 1,9 MB, `ter
 Nic nie jest dodawane sztucznie — wzniesienia poza danymi NMT (np. Beskidy) nie istnieją.
 
 - Każdy kafelek ma własną siatkę terenu co 8 m (co 2 m tam, gdzie są wycinki 1 m) i kolizję
-  typu heightfield w Rapierze; poza kafelkami leży zgrubna siatka co 64 m.
+  typu heightfield w Rapierze (w grupie „grunt”, której samochód nie dotyka — patrz
+  „Model jazdy”); poza kafelkami leży zgrubna siatka co 64 m.
 - Po zbudowaniu kafelka jego obiekty są „nakładane” na teren (`drapeTile`): płaskie warstwy
   (obszary, woda, jezdnie, oznakowanie) i niska geometria są dzielone na krótkie odcinki
   i przesuwane wierzchołek po wierzchołku, a drzewa i drobne obiekty — o wysokość terenu
@@ -233,26 +234,49 @@ Nic nie jest dodawane sztucznie — wzniesienia poza danymi NMT (np. Beskidy) ni
     skrajnię nad tym, co przecina: droga 4,7 m, ścieżka 2,6 m, droga polna 3,5 m, kolej 6 m,
     woda 1 m (plus grubość płyty). Niższe poziomy liczone są najpierw, więc wiadukt nad
     wiaduktem omija pomost pod sobą. Łuk nie może być stromszy niż 8 % (kolej 3 %, ścieżki
-    12 %): gdy dane nie zostawiają miejsca na pełną skrajnię, pomost zostaje niższy.
+    12 %). Gdy jeden łuk nie wystarcza (skrzyżowanie blisko końca mostu, krótki pomost),
+    pomost wznosi się od obu końców z największym dopuszczalnym pochyleniem do poziomego
+    odcinka nad przecinaną drogą, z zaokrąglonymi załomami.
+  - Gdy i tak brakuje miejsca na najmniejszą skrajnię (droga 3,4 m, kolej 4,8 m), droga
+    pod spodem jest obniżana w wykop (`clearanceCuttings`) z łagodnymi (≤ 7 %) zjazdami,
+    ale tylko na odcinku bez skrzyżowań — drogi dochodzące muszą trafić na jej wysokość.
   - Grunt pod pomostem jest obniżany co najmniej pod spód płyty, żeby resztki nasypu z NMT
-    nie przebijały jezdni.
+    nie przebijały jezdni; obniżenie łagodnie wygasa 4 m za krawędzią pomostu, więc droga
+    przechodząca pod spodem nie ma progu. Nasyp dojazdu zaczyna się na końcu mostu i nie
+    sięga pod pomost.
   - Każdy poziom (`layer`) ma własną sieć jezdni z oznakowaniem, więc droga pod wiaduktem
     i wiadukt nad nią są osobnymi nawierzchniami.
   - Konstrukcja (`addBridges`): płyta 0,6–1,4 m zależnie od rodzaju drogi, gzyms ze stalową
     balustradą (mosty drogowe i kładki) albo dźwigary (kolejowe), bariery energochłonne na
     drogach głównych, przyczółki tam, gdzie zaczyna się prześwit, filary z oczepem co
     najwyżej co 32 m (przesuwane tak, by nie stały na jezdni, torach ani w wodzie), a także
-    kolizja pomostu i balustrad (na wysokości pomostu, tak jak heightfield pod drogami, i z
-    3-metrową płytą przejściową na końcach, która łagodnie schodzi w grunt). Pomost ma własną
-    warstwę głębokości, więc spód płyty nie przebija przez nawierzchnię.
-  - Pochylenie auta liczone jest od powierzchni, na której ono jest: pomostu, gdy jedzie po
-    moście, a drogi pod spodem, gdy przejeżdża pod wiaduktem.
+    kolizja pomostu (grunt) i balustrad (ściany). Tam, gdzie do wiaduktu dołącza inna jezdnia
+    tego samego poziomu, krawędź pomostu leży na tamtej jezdni: nie ma tam gzymsu,
+    balustrady, bariery ani ściany kolizji. Pomost ma własną warstwę głębokości, więc spód
+    płyty nie przebija przez nawierzchnię.
 - Przejścia pod drogą (`tunnel=*`) to w NMT doły: model usuwa także krótkie wiadukty, więc
-  droga nad przejazdem wpadałaby w 6-metrową dziurę. `underpassFills` odtwarza tam nasyp —
-  koronę o szerokości jezdni między krawędziami dołu i skarpy 6 m po bokach. Same tunele nie
-  są rysowane.
-- Samochód dostaje pochylenie od nachylenia terenu, a kamera trzyma się co najmniej 0,8 m
-  nad gruntem.
+  droga nad przejazdem wpadałaby w kilkumetrową dziurę. Krótkie tunele (do 120 m), nad
+  którymi któraś droga przechodzi przez taki dół, są otwierane (`openUnderpasses`): odcinek
+  drogi nad dołem staje się mostem (warstwa 1), a tunel zwykłą drogą pod nim — można nim
+  przejechać. Pozostałe tunele nie są rysowane, a nad nimi `underpassFills` odtwarza nasyp —
+  koronę o szerokości jezdni między krawędziami dołu i skarpy 6 m po bokach.
+- Kamera trzyma się co najmniej 0,8 m nad gruntem.
+
+### Model jazdy i kolizje
+
+- Samochód nie stoi na kolizjach terenu ani pomostów, tylko na wysokości powierzchni
+  (`surfaceHeight`) pod czterema kołami, przez tłumione zawieszenie (≈ 1,6 Hz). Pudło kolizji
+  zaczyna się 0,3 m nad jezdnią, więc nie zahacza o krawędzie trójkątów terenu, styki pomostu
+  z drogą, krawężniki ani nierówności.
+- Spośród pomostów brany jest najwyższy nie wyżej niż 0,6 m nad kołami: auto na wiadukcie
+  jedzie po pomoście, auto pod nim — po drodze.
+- Nachylenie pod kołami ciągnie auto w dół zbocza (bez wciśniętych pedałów auto stoi —
+  auto hold); nad ostrym grzbietem koła tracą kontakt i opony przestają działać do lądowania.
+- Teren stromszy niż 70 % albo próg wyższy niż 0,45 m w kierunku jazdy zatrzymuje auto jak
+  ściana (skarpa, mur oporowy, krawędź pomostu).
+- Zderzenia: tylko ściany — budynki z cokołami, wieże i balustrady mostów (grupy kolizji
+  Rapiera, `GROUND_COLLISION_GROUPS` / `CAR_COLLISION_GROUPS` w `client/car.js`).
+- Pochylenie widocznego auta wynika z wysokości pod czterema kołami.
 
 Eksport obejmuje drogi wraz z nawierzchnią, budynki z typem i wysokością, obszary
 użytkowania terenu, wodę, kolej, bariery, drzewa i oznaczone punkty POI. Drzewa są

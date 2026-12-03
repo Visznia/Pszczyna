@@ -26,6 +26,21 @@ function createContactShadowTexture() {
 
 const vehicleModelUrl = new URL("../models/vehicles/yellow-cab.glb", import.meta.url).href;
 
+// Rapier collision groups (membership << 16 | filter). The ground (terrain heightfields,
+// bridge decks) is not collided with: the car stands on the surface height through its
+// suspension, so the box of its body never catches on a terrain edge, a seam between a deck
+// and the road or a bump. It does collide with walls (buildings, railings: default groups).
+const GROUP_GROUND = 0x0001;
+const GROUP_WALL = 0x0002;
+const GROUP_CAR = 0x0004;
+export const GROUND_COLLISION_GROUPS = (GROUP_GROUND << 16) | (0xffff & ~GROUP_CAR);
+export const CAR_COLLISION_GROUPS = (GROUP_CAR << 16) | GROUP_WALL;
+// Ground steeper than this (rise per metre) in the direction of travel stops the car like a
+// wall (an embankment, a retaining wall, the edge of a deck), as does a step higher than
+// MAX_STEP above its wheels.
+const MAX_CLIMB = 0.7;
+const MAX_STEP = 0.45;
+
 export class Car {
   /**
    * `groundHeight(x, z, nearY)` is the height of the road or ground (terrain), 0 on a flat map;
@@ -54,7 +69,10 @@ export class Car {
       speedLimit: 0,
       bodyMotion: 1,
     };
-    this.resetPosition = new THREE.Vector3(spawn.x, groundHeight(spawn.x, spawn.z) + 1, spawn.z);
+    // Height of the body's centre above the road when the suspension is at rest; the visible
+    // car is drawn this much lower (at the wheels' contact).
+    this.rideHeight = config.rideHeight ?? 0.55;
+    this.resetPosition = new THREE.Vector3(spawn.x, groundHeight(spawn.x, spawn.z) + this.rideHeight + 0.1, spawn.z);
     this.resetHeading = spawn.heading ?? 0;
     this.position = new THREE.Vector3();
     this.object = new THREE.Group();
@@ -170,14 +188,21 @@ export class Car {
       .setCanSleep(false);
     this.body = this.physics.createRigidBody(desc);
     this.body.setEnabledRotations(false, true, false, true);
+    // The body box starts above the wheels (kerbs, plinth edges and bumps pass beneath it)
+    // and reaches the roof.
+    const clearance = collider.groundClearance ?? 0.3;
+    const top = collider.height ?? 1.45;
+    const halfHeight = (top - clearance) / 2;
     const colliderDesc = RAPIER.ColliderDesc.cuboid(
       collider.halfWidth ?? 0.95,
-      collider.halfHeight ?? 0.55,
+      halfHeight,
       collider.halfLength ?? 2.1
     )
+      .setTranslation(0, clearance + halfHeight - this.rideHeight, 0)
       .setMass(this.config.mass ?? 1250)
       .setRestitution(this.config.linearRestitution ?? 0.05)
-      .setFriction(this.config.friction ?? 0.9);
+      .setFriction(this.config.friction ?? 0.9)
+      .setCollisionGroups(CAR_COLLISION_GROUPS);
     this.physics.createCollider(colliderDesc, this.body);
   }
 
@@ -208,7 +233,12 @@ export class Car {
     this.brake = 0;
     this.bodyRoll = 0;
     this.bodyPitch = 0;
-    this.body.setTranslation({ x: this.resetPosition.x, y: this.groundHeight(this.resetPosition.x, this.resetPosition.z) + 1, z: this.resetPosition.z }, true);
+    this.lastGround = undefined;
+    this.surfacePitch = 0;
+    this.surfaceRoll = 0;
+    this.slopePitch = undefined;
+    this.slopeRoll = undefined;
+    this.body.setTranslation({ x: this.resetPosition.x, y: this.groundHeight(this.resetPosition.x, this.resetPosition.z) + this.rideHeight + 0.1, z: this.resetPosition.z }, true);
     this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
     this.body.setRotation(
@@ -224,7 +254,7 @@ export class Car {
     if (![spawn.x, spawn.z, spawn.heading].every(Number.isFinite)) {
       throw new Error("Nieprawidłowy punkt startowy pojazdu");
     }
-    this.resetPosition.set(spawn.x, this.groundHeight(spawn.x, spawn.z) + 1, spawn.z);
+    this.resetPosition.set(spawn.x, this.groundHeight(spawn.x, spawn.z) + this.rideHeight + 0.1, spawn.z);
     this.resetHeading = spawn.heading;
     this.reset();
   }
@@ -241,6 +271,10 @@ export class Car {
    * turn it through the yaw moment and inertia, so the car settles into a turn, can under-
    * or oversteer, and slides with the handbrake (rear grip drops). Below a few m/s slip angles
    * are ill-defined, so the model blends into kinematic steering (v·tanδ / wheelbase).
+   *
+   * Vertical: the body is held above the surface under its four wheels by a damped spring
+   * (suspension) instead of resting on the ground colliders; the grade under the wheels pulls
+   * the car downhill. Tyres only push while the wheels touch (not in the air over a crest).
    */
   update(dt) {
     // Rapier retains accumulated forces between steps; apply only this step's forces.
@@ -260,13 +294,76 @@ export class Car {
     const right = this.keys.has("KeyD") || this.keys.has("ArrowRight");
     const handbrake = this.keys.has("Space");
 
-    const velocity = this.body.linvel();
+    let velocity = this.body.linvel();
     const rotation = this.body.rotation();
     const quaternion = new THREE.Quaternion(rotation.x, rotation.y, rotation.z, rotation.w);
     const forwardVector = new THREE.Vector3(0, 0, -1).applyQuaternion(quaternion);
     forwardVector.y = 0;
     forwardVector.normalize();
     const leftVector = new THREE.Vector3(forwardVector.z, 0, -forwardVector.x);
+
+    // --- suspension: the surface under the wheels ---------------------------------------------
+    const position = this.body.translation();
+    const contactY = position.y - this.rideHeight;
+    const halfWheelbase = wheelbase / 2;
+    const halfTrack = (config.track ?? 1.6) / 2;
+    const groundAt = (along, side) => this.groundHeight(
+      position.x + forwardVector.x * along + leftVector.x * side,
+      position.z + forwardVector.z * along + leftVector.z * side,
+      contactY
+    );
+    const frontLeft = groundAt(halfWheelbase, halfTrack);
+    const frontRight = groundAt(halfWheelbase, -halfTrack);
+    const rearLeft = groundAt(-halfWheelbase, halfTrack);
+    const rearRight = groundAt(-halfWheelbase, -halfTrack);
+    // The body rests on the four wheels; over a crest the middle of the car holds it up.
+    const ground = Math.max((frontLeft + frontRight + rearLeft + rearRight) / 4, groundAt(0, 0));
+    const grade = (frontLeft + frontRight - rearLeft - rearRight) / (4 * halfWheelbase);
+    this.surfacePitch = Math.atan(grade);
+    this.surfaceRoll = Math.atan((frontRight + rearRight - frontLeft - rearLeft) / (4 * halfTrack));
+    const gravityAcceleration = gravity * this.body.gravityScale();
+    const groundSpeed = this.lastGround === undefined ? 0 : THREE.MathUtils.clamp((ground - this.lastGround) / dt, -15, 15);
+    this.lastGround = ground;
+    let error = ground + this.rideHeight - position.y;
+    if (error > MAX_STEP * 0.8) {
+      // Sunk into the road (a step up the wall check let through): stand on it at once.
+      this.body.setTranslation({ x: position.x, y: ground + this.rideHeight, z: position.z }, true);
+      this.body.setLinvel({ x: velocity.x, y: Math.max(velocity.y, groundSpeed), z: velocity.z }, true);
+      velocity = this.body.linvel();
+      error = 0;
+    }
+    // Wheels on the ground while the body is within the suspension's droop: they follow small
+    // bumps on their own, so a bumpy road does not cost grip.
+    const onGround = error > -(config.suspensionTravel ?? 0.3);
+    let lift = 0;
+    if (onGround) {
+      const omega = 2 * Math.PI * (config.suspensionFrequency ?? 1.6);
+      const zeta = config.suspensionDamping ?? 0.8;
+      lift = Math.max(0, mass * (gravityAcceleration + omega * omega * error + 2 * zeta * omega * (groundSpeed - velocity.y)));
+    }
+
+    // --- walls in the ground: too steep or too high a step ahead stops the car ----------------
+    const horizontal = Math.hypot(velocity.x, velocity.z);
+    if (horizontal > 0.05) {
+      const dirX = velocity.x / horizontal;
+      const dirZ = velocity.z / horizontal;
+      // Where the front (or back) bumper is heading, in the direction of travel.
+      const reach = Math.abs(dirX * forwardVector.x + dirZ * forwardVector.z) * halfWheelbase + 0.9;
+      const probe = (distance) => this.groundHeight(position.x + dirX * distance, position.z + dirZ * distance, contactY);
+      const near = probe(reach);
+      const ahead = probe(reach + 0.5);
+      // Where the bumper will be after this step: a step it would run into.
+      const run = 0.5 + horizontal * dt;
+      const far = probe(reach + run);
+      const steep = (ahead - near) / 0.5 > MAX_CLIMB && ahead - contactY > 0.15;
+      const step = far - near > MAX_STEP && (far - near) / run > MAX_CLIMB / 2;
+      if (steep || step) {
+        // Remove the motion into the slope, as a wall contact would (with a little give back).
+        const into = velocity.x * dirX + velocity.z * dirZ;
+        this.body.setLinvel({ x: velocity.x - dirX * into * 1.1, y: velocity.y, z: velocity.z - dirZ * into * 1.1 }, true);
+        velocity = this.body.linvel();
+      }
+    }
     // Vehicle frame: x forward, y left, yaw rate positive to the left (counter-clockwise).
     const vx = velocity.x * forwardVector.x + velocity.z * forwardVector.z;
     const vy = velocity.x * leftVector.x + velocity.z * leftVector.z;
@@ -319,7 +416,12 @@ export class Car {
       resist *= scale;
     }
     const tractionLimit = grip * mass * gravity;
-    const longitudinal = THREE.MathUtils.clamp(drive + brakeForce, -tractionLimit, tractionLimit) + resist;
+    // Gravity along the grade. Standing still without the pedals the car holds (auto hold).
+    let slopeForce = -mass * gravityAcceleration * grade / Math.sqrt(1 + grade * grade);
+    if (!forwardKey && !backwardKey) slopeForce *= THREE.MathUtils.smoothstep(speed, 0.3, 1.2);
+    const longitudinal = onGround
+      ? THREE.MathUtils.clamp(drive + brakeForce, -tractionLimit, tractionLimit) + resist + slopeForce
+      : -direction * (config.dragCoefficient ?? 0.42) * vx * vx;
 
     // --- steering ------------------------------------------------------------------------
     const steeringInput = (left ? 1 : 0) - (right ? 1 : 0);
@@ -381,15 +483,16 @@ export class Car {
 
     // Reversing and crawling use the kinematic model; the tyre model takes over from ~3–6 m/s.
     const blend = vx > 0 ? THREE.MathUtils.smoothstep(vx, 3, 6) : 0;
-    yawRate = THREE.MathUtils.lerp(kinematicYaw, dynamicYaw, blend);
-    const lateral = THREE.MathUtils.lerp(kinematicLateral, dynamicLateral, blend);
+    // In the air the tyres do nothing: the car keeps its spin and drifts on.
+    if (onGround) yawRate = THREE.MathUtils.lerp(kinematicYaw, dynamicYaw, blend);
+    const lateral = onGround ? THREE.MathUtils.lerp(kinematicLateral, dynamicLateral, blend) : 0;
     // The steered front tyre's force also points backwards (−F·sinδ): cornering costs speed.
-    const corneringDrag = -forceFront * Math.sin(steer) * blend;
+    const corneringDrag = onGround ? -forceFront * Math.sin(steer) * blend : 0;
     this.body.setAngvel({ x: 0, y: yawRate, z: 0 }, true);
 
     this.body.addForce({
       x: forwardVector.x * (longitudinal + corneringDrag) + leftVector.x * lateral,
-      y: 0,
+      y: lift,
       z: forwardVector.z * (longitudinal + corneringDrag) + leftVector.z * lateral,
     }, true);
 
@@ -431,7 +534,7 @@ export class Car {
   sync(alpha = 1) {
     const position = this.body.translation();
     const rotation = this.body.rotation();
-    if (position.y < this.groundHeight(position.x, position.z) - 20) {
+    if (position.y < this.groundHeight(position.x, position.z, position.y) - 20) {
       this.reset();
       return;
     }
@@ -442,20 +545,13 @@ export class Car {
     if (!this.previousPosition) this.savePreviousState();
     this.position.lerpVectors(this.previousPosition, this.currentPosition, alpha);
     this.object.quaternion.slerpQuaternions(this.previousRotation, this.currentRotation, alpha);
-    this.object.position.set(this.position.x, this.position.y - 0.55, this.position.z);
-    // The physics body stays level; the visible car leans with the slope under its wheels.
-    const q = this.object.quaternion;
-    const fx = -2 * (q.x * q.z + q.w * q.y);
-    const fz = -(1 - 2 * (q.x * q.x + q.y * q.y));
-    const length = Math.hypot(fx, fz) || 1;
-    const dx = fx / length;
-    const dz = fz / length;
-    const { x, z } = this.position;
-    const ground = (gx, gz) => this.groundHeight(gx, gz, this.position.y);
-    const slopePitch = Math.atan2(ground(x + dx * 1.4, z + dz * 1.4) - ground(x - dx * 1.4, z - dz * 1.4), 2.8);
-    const slopeRoll = Math.atan2(ground(x - dz * 0.8, z + dx * 0.8) - ground(x + dz * 0.8, z - dx * 0.8), 1.6);
-    this.slopePitch = THREE.MathUtils.lerp(this.slopePitch ?? slopePitch, slopePitch, 0.3);
-    this.slopeRoll = THREE.MathUtils.lerp(this.slopeRoll ?? slopeRoll, slopeRoll, 0.3);
+    this.object.position.set(this.position.x, this.position.y - this.rideHeight, this.position.z);
+    // The physics body stays level; the visible car leans with the surface under its wheels
+    // (measured by the suspension in update), eased so single bumps do not jolt it.
+    const slopePitch = this.surfacePitch ?? 0;
+    const slopeRoll = this.surfaceRoll ?? 0;
+    this.slopePitch = THREE.MathUtils.lerp(this.slopePitch ?? slopePitch, slopePitch, 0.25);
+    this.slopeRoll = THREE.MathUtils.lerp(this.slopeRoll ?? slopeRoll, slopeRoll, 0.25);
     this.tilt?.rotation.set((this.bodyPitch ?? 0) + this.slopePitch, 0, (this.bodyRoll ?? 0) + this.slopeRoll);
   }
 

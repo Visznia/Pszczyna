@@ -104,7 +104,7 @@ function worldOn(profile) {
   for (let row = 0; row < 3; row++) profile.forEach((height, column) => { samples[row * width + column] = height * 100; });
   world.setTerrain(createTerrain({ cellSize: 10, x0: 0, z0: -10, width, height: 3, scale: 0.01 }, samples));
   const colliders = [];
-  world.physics = { addTrimesh: (positions) => colliders.push(positions) };
+  world.physics = { addTrimesh: (positions, _indices, options = {}) => colliders.push(Object.assign(positions, { ground: !!options.ground })) };
   return { world, colliders };
 }
 
@@ -148,9 +148,14 @@ test("a bridge has a slab, railings, abutments and a deck collider over the gap"
   assert.ok(low < -0.75 - 0.3, "abutments reach below the slab into the bank");
   assert.ok(Math.abs(high - 0.22) < 1e-6, "cornice above the deck");
   assert.ok(yRange(railings.geometry)[1] > 1.2);
-  assert.equal(colliders.length, 1);
-  const heights = colliders[0].filter((_, index) => index % 3 === 1);
-  assert.ok(Math.min(...heights) > -0.01, "the car drives on the deck, not in the valley");
+  // The deck surface (ground group) and its railings as walls, the only part the car hits.
+  assert.equal(colliders.length, 2);
+  const deck = colliders.find((collider) => collider.ground);
+  const walls = colliders.find((collider) => !collider.ground);
+  assert.ok(deck && walls);
+  const heights = deck.filter((_, index) => index % 3 === 1);
+  assert.ok(Math.min(...heights) > -0.01, "the deck collider runs on the deck, not in the valley");
+  assert.ok(Math.max(...walls.filter((_, index) => index % 3 === 1)) > 1.2, "railings are walls");
 });
 
 test("1 m patches replace the 10 m grid inside and blend into it at their border", () => {

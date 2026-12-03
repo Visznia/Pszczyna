@@ -4,7 +4,7 @@ import RAPIER from "@dimforge/rapier3d-compat";
 import { KTX2Loader } from "three/addons/loaders/KTX2Loader.js";
 import { GameWorld, setModelKtx2Loader } from "./world.js";
 import { createTileStreamer } from "./tileStreamer.js";
-import { Car } from "./car.js";
+import { Car, GROUND_COLLISION_GROUPS } from "./car.js";
 import { CAMERA_MODES, FollowCamera } from "./camera.js";
 import { createHud } from "./hud.js";
 import { createMinimap } from "./minimap.js";
@@ -46,22 +46,28 @@ const sun = environment.keyLight;
 await RAPIER.init();
 const worldPhysics = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
 // World geometry reaches physics through this sink, so the same code can record colliders in the tile worker.
+// Ground (terrain, bridge decks) is in its own collision group: the car rides on the surface
+// height through its suspension (car.js) and collides only with walls (buildings, railings).
 const physicsSink = {
   addGround(size, y = 0) {
     return worldPhysics.createCollider(RAPIER.ColliderDesc.cuboid(size / 2, 0.05, size / 2)
       .setTranslation(0, y - 0.05, 0)
-      .setFriction(0));
+      .setFriction(0)
+      .setCollisionGroups(GROUND_COLLISION_GROUPS));
   },
   /** Terrain of one tile (see GameWorld.addTileGround); frictionless like the flat ground. */
   addHeightfield({ nrows, ncols, heights, scale, translation }) {
     return worldPhysics.createCollider(RAPIER.ColliderDesc.heightfield(nrows, ncols, heights, scale)
       .setTranslation(translation.x, translation.y, translation.z)
-      .setFriction(0));
+      .setFriction(0)
+      .setCollisionGroups(GROUND_COLLISION_GROUPS));
   },
-  addTrimesh(positions, indices, { friction = 0.5, restitution = 0 } = {}) {
-    return worldPhysics.createCollider(RAPIER.ColliderDesc.trimesh(positions, indices)
+  addTrimesh(positions, indices, { friction = 0.5, restitution = 0, ground = false } = {}) {
+    const desc = RAPIER.ColliderDesc.trimesh(positions, indices)
       .setFriction(friction)
-      .setRestitution(restitution));
+      .setRestitution(restitution);
+    if (ground) desc.setCollisionGroups(GROUND_COLLISION_GROUPS);
+    return worldPhysics.createCollider(desc);
   },
   removeCollider(collider) {
     worldPhysics.removeCollider(collider, false);
@@ -97,7 +103,8 @@ const startupProgress = setInterval(() => {
   setLoadingText(`Budowanie okolicy… ${loaded}/${wanted}`);
 }, 150);
 
-const car = new Car(scene, worldPhysics, spawn, gameConfig.car, (x, z, nearY) => gameWorld.surfaceHeight(x, z, nearY));
+// The car follows the highest surface (ground or a deck) at most a kerb's step above its wheels.
+const car = new Car(scene, worldPhysics, spawn, gameConfig.car, (x, z, nearY) => gameWorld.surfaceHeight(x, z, nearY, 0.6));
 await Promise.all([car.modelReady, startupTiles]);
 clearInterval(startupProgress);
 console.info(`Start: ${Math.round(performance.now())} ms, kafelki: ${tileStreamer.stats().loaded}`);

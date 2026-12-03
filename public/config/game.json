@@ -33,9 +33,15 @@
     },
     "collider": {
       "halfWidth": 0.95,
-      "halfHeight": 0.55,
-      "halfLength": 2.1
+      "halfLength": 2.1,
+      "groundClearance": 0.3,
+      "height": 1.45
     },
+    "rideHeight": 0.55,
+    "track": 1.6,
+    "suspensionFrequency": 1.6,
+    "suspensionDamping": 0.8,
+    "suspensionTravel": 0.3,
     "enginePower": 72000,
     "maxDriveForce": 7000,
     "maxSpeed": 38,

@@ -226,12 +226,16 @@ export function bridgeSlab(way, isRail = false) {
   return NON_DRIVEABLE_WAY_TYPES.has(way.type) ? 0.6 : 0.9;
 }
 
-/** Clearance (m) a bridge leaves above a way of this kind passing beneath it. */
-function clearanceUnder(way, kind) {
-  if (kind === "rail") return 6;
+/**
+ * Clearance (m) a bridge leaves above a way of this kind passing beneath it: the usual one,
+ * or (`least`) the least a game vehicle (or a walker, a train) needs, below which the way
+ * beneath is taken down rather than the bridge left touching it.
+ */
+function clearanceUnder(way, kind, least = false) {
+  if (kind === "rail") return least ? 4.8 : 6;
   if (kind === "water") return 1;
-  if (NON_DRIVEABLE_WAY_TYPES.has(way.type)) return way.type === "track" ? 3.5 : 2.6;
-  return 4.7;
+  if (NON_DRIVEABLE_WAY_TYPES.has(way.type)) return way.type === "track" ? (least ? 3 : 3.5) : (least ? 2.3 : 2.6);
+  return least ? 3.4 : 4.7;
 }
 
 /** Steepest grade a deck's crest may give: railways climb little, paths and steps much. */
@@ -250,6 +254,10 @@ export function wayLevel(way) {
 // rises back within this many metres either side of the crossing.
 const UNDERPASS_DEPTH = 0.7;
 const UNDERPASS_REACH = 40;
+// Tunnels up to this long (m) under ways that cross them in a pit are opened as underpasses.
+const UNDERPASS_MAX_LENGTH = 120;
+// Steepest grade (smoothstep peak) of a road taken down into a cutting under a low bridge.
+const CUTTING_GRADE = 0.07;
 // The grade of the road leading onto a bridge is fitted over this stretch (m from its end).
 const APPROACH_FIT = [8, 24];
 
@@ -970,10 +978,10 @@ export class GameWorld {
   /**
    * Height of what stands at (x, z): a bridge deck when (x, z) is on the carriageway of a
    * bridge and not beside a road beneath it, the ground otherwise. With `nearY` (e.g. a car's
-   * height) it is the highest surface there (ground or a deck of any level) not above nearY + 1.5,
-   * so a car on a deck follows the deck and one beneath it the road.
+   * height) it is the highest surface there (ground or a deck of any level) not above
+   * nearY + `step`, so a car on a deck follows the deck and one beneath it the road.
    */
-  surfaceHeight(x, z, nearY = null) {
+  surfaceHeight(x, z, nearY = null, step = 1.5) {
     const terrain = this.terrain;
     if (terrain.flat) return 0;
     if (nearY !== null && Number.isFinite(nearY)) {
@@ -981,7 +989,7 @@ export class GameWorld {
       for (const level of this.levelNetworks?.keys() ?? []) {
         if (level === 0) continue;
         const deck = terrain.bridgeHeightAt(x, z, level);
-        if (deck !== null && deck <= nearY + 1.5 && deck > best) best = deck;
+        if (deck !== null && deck <= nearY + step && deck > best) best = deck;
       }
       return best;
     }
@@ -998,22 +1006,31 @@ export class GameWorld {
     this.terrain = terrain;
     terrain.setBridges([]);
     terrain.setFills([]);
+    this.groundNodeWays = null;
+    if (this.openUnderpasses()) {
+      this.buildWayGrids(this.mapWays);
+      this.buildRoadNetwork(this.mapWays);
+    }
     const fills = this.underpassFills();
     terrain.setFills(fills);
     const approaches = this.bridgeApproaches();
-    terrain.setFills([...fills, ...[...approaches.values()].map((approach) => approach.fill)]);
-    terrain.setBridges(this.bridgeDecks(approaches));
+    const embankments = [...fills, ...[...approaches.values()].map((approach) => approach.fill)];
+    terrain.setFills(embankments);
+    const decks = this.bridgeDecks(approaches);
+    terrain.setFills([...embankments, ...this.clearanceCuttings(decks)]);
+    terrain.setBridges(decks);
     this.buildLevelNetworks();
   }
 
   /**
-   * Embankments to restore over underpasses. The terrain model has every bridge removed, so a
-   * road or railway that crosses a tunnel way (an underpass beneath it) sits in a pit there.
-   * Walking out from the crossing to where the ground rises back (the pit's rim, within
-   * UNDERPASS_REACH), the crown runs straight between the rims. No rim → no pit (the model
-   * already has the embankment), nothing to restore.
+   * Where a road or railway crosses a tunnel way (an underpass beneath it) in a pit of the
+   * terrain model: the model has every bridge removed, so the way above dips down to the
+   * floor of the underpass there. Walking out from the crossing to where the ground rises
+   * back (the pit's rim, within UNDERPASS_REACH) gives the stretch that stood on the
+   * structure. One entry per crossing: { tunnel, way, rail, from, to (distances along the way,
+   * null without a pit), heightAlong, pointAt }.
    */
-  underpassFills() {
+  underpassSpans() {
     if (this.terrain.flat) return [];
     const tunnels = [...(this.mapWays ?? []), ...(this.mapRailways ?? [])].filter((way) => way.tunnel && way.points.length >= 2);
     if (!tunnels.length) return [];
@@ -1021,10 +1038,14 @@ export class GameWorld {
       ...(this.mapWays ?? []).map((way) => ({ way, rail: false })),
       ...(this.mapRailways ?? []).map((way) => ({ way, rail: true })),
     ].filter(({ way }) => !way.tunnel && !way.bridge && way.points.length >= 2);
-    const fills = [];
+    const keyOf = (point) => `${point.lon.toFixed(7)},${point.lat.toFixed(7)}`;
+    const spans = [];
     for (const tunnel of tunnels) {
       const under = this.localFeature(tunnel).points;
+      const tunnelNodes = new Set(tunnel.points.map(keyOf));
       for (const { way, rail } of overs) {
+        // Ways joining the tunnel at its nodes lead into it, they do not pass over it.
+        if (way.points.some((point) => tunnelNodes.has(keyOf(point)))) continue;
         const points = this.localFeature(way).points;
         const lengths = [0];
         for (let index = 1; index < points.length; index++) {
@@ -1061,25 +1082,289 @@ export class GameWorld {
             };
             const start = rim(-1);
             const end = rim(1);
-            if (start === null || end === null) continue;
-            const from = Math.max(0, start);
-            const to = Math.min(total, end);
-            const startHeight = heightAlong(from);
-            const endHeight = heightAlong(to);
-            const fillPoints = [];
-            const heights = [];
-            const steps = Math.max(1, Math.ceil((to - from) / 2));
-            for (let step = 0; step <= steps; step++) {
-              const u = step / steps;
-              fillPoints.push(pointAt(from + (to - from) * u));
-              heights.push(startHeight + (endHeight - startHeight) * u);
-            }
-            fills.push({ points: fillPoints, heights, halfWidth: bridgeHalfWidth(way, rail) + 1, way });
+            const pit = start !== null && end !== null;
+            spans.push({
+              tunnel, way, rail, total, heightAlong, pointAt,
+              from: pit ? Math.max(0, start) : null,
+              to: pit ? Math.min(total, end) : null,
+            });
           }
         }
       }
     }
+    return spans;
+  }
+
+  /**
+   * Embankments to restore over underpasses that stay tunnels (see openUnderpasses): the
+   * crown runs straight between the rims of the pit. No rim → no pit (the model already has
+   * the embankment), nothing to restore.
+   */
+  underpassFills() {
+    const fills = [];
+    for (const { way, rail, from, to, heightAlong, pointAt } of this.underpassSpans()) {
+      if (from === null) continue;
+      const startHeight = heightAlong(from);
+      const endHeight = heightAlong(to);
+      const fillPoints = [];
+      const heights = [];
+      const steps = Math.max(1, Math.ceil((to - from) / 2));
+      for (let step = 0; step <= steps; step++) {
+        const u = step / steps;
+        fillPoints.push(pointAt(from + (to - from) * u));
+        heights.push(startHeight + (endHeight - startHeight) * u);
+      }
+      fills.push({ points: fillPoints, heights, halfWidth: bridgeHalfWidth(way, rail) + 1, way });
+    }
     return fills;
+  }
+
+  /**
+   * Short tunnels are underpasses: a road, path or railway passing under an embankment. The
+   * terrain model shows them open (bridges removed), so instead of burying the way under a
+   * restored embankment, the stretch of each way above (the pit, see underpassSpans) becomes
+   * a bridge of its own and the tunnel an ordinary way beneath it: it is drawn and can be
+   * driven through. Only when some way over the tunnel crosses it in a pit. Returns whether
+   * anything changed (the way lists are replaced, the indices have to be rebuilt).
+   */
+  openUnderpasses() {
+    if (this.terrain.flat) return false;
+    const spans = this.underpassSpans();
+    if (!spans.length) return false;
+    const byTunnel = new Map();
+    for (const span of spans) {
+      if (!byTunnel.has(span.tunnel)) byTunnel.set(span.tunnel, []);
+      byTunnel.get(span.tunnel).push(span);
+    }
+    const opened = new Set();
+    const cuts = new Map(); // way above → [[from, to], …]
+    for (const [tunnel, list] of byTunnel) {
+      const points = this.localFeature(tunnel).points;
+      let length = 0;
+      for (let index = 1; index < points.length; index++) length += Math.hypot(points[index].x - points[index - 1].x, points[index].z - points[index - 1].z);
+      if (length > UNDERPASS_MAX_LENGTH || !list.some((span) => span.from !== null)) continue;
+      opened.add(tunnel);
+      for (const { way, from, to } of list) {
+        // A way crossing without a pit runs at the level of the underpass (a path down into it).
+        if (from === null) continue;
+        if (!cuts.has(way)) cuts.set(way, []);
+        cuts.get(way).push([from, to]);
+      }
+    }
+    if (!opened.size) return false;
+    const split = (way) => {
+      const intervals = cuts.get(way).sort((a, b) => a[0] - b[0]);
+      const merged = [];
+      for (const [from, to] of intervals) {
+        if (merged.length && from <= merged.at(-1)[1] + 2) merged.at(-1)[1] = Math.max(merged.at(-1)[1], to);
+        else merged.push([from, to]);
+      }
+      const local = this.localFeature(way).points;
+      const lengths = [0];
+      for (let index = 1; index < local.length; index++) {
+        lengths.push(lengths[index - 1] + Math.hypot(local[index].x - local[index - 1].x, local[index].z - local[index - 1].z));
+      }
+      const total = lengths.at(-1);
+      // Node at a distance along the way: an existing one within 0.5 m, else a new one.
+      const nodeAt = (distance) => {
+        for (let index = 0; index < local.length; index++) {
+          if (Math.abs(lengths[index] - distance) < 0.5) return { node: way.points[index], index, fresh: false };
+        }
+        let index = 1;
+        while (index < local.length - 1 && lengths[index] < distance) index++;
+        const t = (distance - lengths[index - 1]) / (lengths[index] - lengths[index - 1] || 1);
+        const a = way.points[index - 1];
+        const b = way.points[index];
+        return { node: { lon: a.lon + (b.lon - a.lon) * t, lat: a.lat + (b.lat - a.lat) * t }, index, fresh: true };
+      };
+      // Breaks: [distance, node, insert-before index] in order along the way.
+      const breaks = [];
+      for (const [from, to] of merged) {
+        for (const distance of [from, to]) {
+          if (distance > 0.5 && distance < total - 0.5) breaks.push({ distance, ...nodeAt(distance) });
+          else breaks.push({ distance: distance <= 0.5 ? 0 : total, node: distance <= 0.5 ? way.points[0] : way.points.at(-1), index: distance <= 0.5 ? 0 : local.length - 1, fresh: false });
+        }
+      }
+      const pieces = [];
+      let current = [way.points[0]];
+      let onBridge = false;
+      let next = 0;
+      const close = () => {
+        if (current.length >= 2) {
+          const piece = { ...way, points: current };
+          if (onBridge) Object.assign(piece, { bridge: true, layer: 1 });
+          if (way.id !== undefined) piece.id = way.id + pieces.length * 0.01;
+          pieces.push(piece);
+        }
+      };
+      for (let index = 1; index <= way.points.length; index++) {
+        // Breaks lying before node `index` (or on it).
+        while (next < breaks.length && (index === way.points.length || breaks[next].distance <= lengths[index] + 1e-6)) {
+          const { node } = breaks[next];
+          if (current.at(-1) !== node) current.push(node);
+          close();
+          current = [node];
+          onBridge = !onBridge;
+          next++;
+        }
+        if (index < way.points.length && current.at(-1) !== way.points[index]) current.push(way.points[index]);
+      }
+      close();
+      return pieces;
+    };
+    const replace = (list) => list.flatMap((way) => {
+      if (opened.has(way)) {
+        const open = { ...way, tunnel: false };
+        delete open.layer;
+        return [open];
+      }
+      return cuts.has(way) ? split(way) : [way];
+    });
+    this.mapWays = replace(this.mapWays ?? []);
+    this.mapRailways = replace(this.mapRailways ?? []);
+    return true;
+  }
+
+  /**
+   * Cuttings where a bridge could not clear what passes beneath it (bridgeDecks: `deficits`):
+   * the data leave the deck too low, usually because the way beneath runs in a cutting the
+   * terrain model is too coarse to show. That way is taken down by the missing height under
+   * the deck and eases back to the ground along itself (and the ways it continues into) at a
+   * gentle grade, with side slopes beside it.
+   */
+  clearanceCuttings(decks) {
+    const cuttings = [];
+    for (const deck of decks) {
+      for (const deficit of deck.deficits ?? []) {
+        const { way, kind, x, z, deckHalfWidth } = deficit;
+        let depth = deficit.depth;
+        const rail = kind === "rail";
+        const plateau = deckHalfWidth * 1.5 + 3;
+        const reach = plateau + (depth * 1.5) / CUTTING_GRADE;
+        let back = this.groundPath(way, x, z, -1, reach);
+        let ahead = this.groundPath(way, x, z, 1, reach);
+        // Roads joining the way must meet it at their own height: the cutting has eased out
+        // before the nearest junction, and is only as deep as that leaves room for.
+        const room = Math.min(back.junction ?? Infinity, ahead.junction ?? Infinity) - 2;
+        if (room < reach) {
+          depth = Math.min(depth, ((room - plateau) * CUTTING_GRADE) / 1.5);
+          if (depth < 0.4) continue;
+          back = this.groundPath(way, x, z, -1, room);
+          ahead = this.groundPath(way, x, z, 1, room);
+        }
+        const end = Math.min(reach, room);
+        const line = [...back.reverse(), ...ahead.slice(1)];
+        if (line.length < 2) continue;
+        const crossing = back.length - 1;
+        const distances = line.map(() => 0);
+        for (let index = crossing + 1; index < line.length; index++) distances[index] = distances[index - 1] + Math.hypot(line[index].x - line[index - 1].x, line[index].z - line[index - 1].z);
+        for (let index = crossing - 1; index >= 0; index--) distances[index] = distances[index + 1] + Math.hypot(line[index].x - line[index + 1].x, line[index].z - line[index + 1].z);
+        const points = resamplePolyline(line, 2);
+        // Distance from the crossing for each resampled point (nearest original vertex + offset).
+        const fromCrossing = (point) => {
+          let best = Infinity;
+          for (let index = 1; index < line.length; index++) {
+            const a = line[index - 1];
+            const b = line[index];
+            const dx = b.x - a.x;
+            const dz = b.z - a.z;
+            const t = Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.z - a.z) * dz) / (dx * dx + dz * dz || 1)));
+            if (Math.hypot(point.x - a.x - dx * t, point.z - a.z - dz * t) > 0.01) continue;
+            best = Math.min(best, distances[index - 1] + (distances[index] - distances[index - 1]) * t);
+          }
+          return best;
+        };
+        const heights = points.map((point) => {
+          const along = fromCrossing(point);
+          const shape = 1 - smoothstep(plateau, end, Number.isFinite(along) ? along : end);
+          return this.heightAt(point.x, point.z) - depth * shape;
+        });
+        cuttings.push({ points, heights, halfWidth: bridgeHalfWidth(way, rail) + 1, slope: Math.max(6, depth * 2), lower: true, way });
+      }
+    }
+    return cuttings;
+  }
+
+  /**
+   * Local points along `way` from its point nearest (x, z), in `direction` (±1 along its
+   * nodes), for `length` metres: at its end it carries on into the ground way that continues
+   * most nearly straight. Starts with the point at (x, z) itself.
+   */
+  groundPath(way, x, z, direction, length) {
+    const keyOf = (point) => `${point.lon.toFixed(7)},${point.lat.toFixed(7)}`;
+    if (!this.groundNodeWays) {
+      this.groundNodeWays = new Map();
+      for (const candidate of [...(this.mapWays ?? []), ...(this.mapRailways ?? [])]) {
+        if (candidate.bridge || candidate.tunnel || candidate.points.length < 2) continue;
+        candidate.points.forEach((point, index) => {
+          const key = keyOf(point);
+          if (!this.groundNodeWays.has(key)) this.groundNodeWays.set(key, []);
+          this.groundNodeWays.get(key).push({ way: candidate, index });
+        });
+      }
+    }
+    // Start: the nearest point of the way.
+    const local = this.localFeature(way).points;
+    let best = null;
+    for (let index = 1; index < local.length; index++) {
+      const a = local[index - 1];
+      const b = local[index];
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / (dx * dx + dz * dz || 1)));
+      const distance = Math.hypot(x - a.x - dx * t, z - a.z - dz * t);
+      if (!best || distance < best.distance) best = { distance, index, point: { x: a.x + dx * t, z: a.z + dz * t } };
+    }
+    const path = [best.point];
+    let walked = 0;
+    let current = way;
+    let index = direction > 0 ? best.index : best.index - 1;
+    const visited = new Set([way]);
+    while (walked < length) {
+      const points = this.localFeature(current).points;
+      while (index >= 0 && index < points.length && walked < length) {
+        const previous = path.at(-1);
+        const step = Math.hypot(points[index].x - previous.x, points[index].z - previous.z);
+        if (walked + step >= length) {
+          const t = (length - walked) / (step || 1);
+          path.push({ x: previous.x + (points[index].x - previous.x) * t, z: previous.z + (points[index].z - previous.z) * t });
+          return path;
+        }
+        if (step > 1e-6) path.push(points[index]);
+        walked += step;
+        // A node shared with other ground ways (beyond the one carried on into) is a junction.
+        if (path.junction === undefined) {
+          const others = (this.groundNodeWays.get(keyOf(current.points[index])) ?? []).filter((entry) => entry.way !== current).length;
+          const atEnd = index === 0 || index === points.length - 1;
+          if (others > (atEnd ? 1 : 0)) path.junction = walked;
+        }
+        index += direction;
+      }
+      if (walked >= length || path.length < 2) break;
+      // At the end of `current`: carry on into the straightest continuation.
+      const end = current.points[direction > 0 ? current.points.length - 1 : 0];
+      const incoming = { x: path.at(-1).x - path.at(-2).x, z: path.at(-1).z - path.at(-2).z };
+      const incomingLength = Math.hypot(incoming.x, incoming.z) || 1;
+      let next = null;
+      for (const { way: candidate, index: at } of this.groundNodeWays.get(keyOf(end)) ?? []) {
+        if (visited.has(candidate)) continue;
+        const points = this.localFeature(candidate).points;
+        for (const step of [-1, 1]) {
+          const neighbour = points[at + step];
+          if (!neighbour) continue;
+          const dx = neighbour.x - points[at].x;
+          const dz = neighbour.z - points[at].z;
+          const dot = (dx * incoming.x + dz * incoming.z) / ((Math.hypot(dx, dz) || 1) * incomingLength);
+          if (dot > 0.6 && (!next || dot > next.dot)) next = { dot, way: candidate, index: at + step, direction: step };
+        }
+      }
+      if (!next) break;
+      visited.add(next.way);
+      current = next.way;
+      index = next.index;
+      direction = next.direction;
+    }
+    return path;
   }
 
   /**
@@ -1174,7 +1459,7 @@ export class GameWorld {
         }
         approaches.set(key, {
           height: line(0),
-          fill: { points: fillPoints, heights, halfWidth: bridgeHalfWidth(best.ground, railways.includes(best.ground)) + 1, way: best.ground },
+          fill: { points: fillPoints, heights, halfWidth: bridgeHalfWidth(best.ground, railways.includes(best.ground)) + 1, way: best.ground, openStart: true },
         });
       }
     }
@@ -1272,7 +1557,15 @@ export class GameWorld {
             const x = points[i - 1].x + (points[i].x - points[i - 1].x) * t;
             const z = points[i - 1].z + (points[i].z - points[i - 1].z) * t;
             const under = other.bridge ? deckHeightOf(other, x, z) : this.heightAt(x, z);
-            minimums.push({ at: lengths[i - 1] + (lengths[i] - lengths[i - 1]) * t, height: under + clearanceUnder(other, kind) + slab });
+            // Level over the whole width of what passes beneath, with a little margin.
+            const halfSpan = (kind === "water" ? 2 : bridgeHalfWidth(other, kind === "rail")) + 2;
+            minimums.push({
+              at: lengths[i - 1] + (lengths[i] - lengths[i - 1]) * t,
+              height: under + clearanceUnder(other, kind) + slab,
+              // Below this the way beneath is lowered (clearanceCuttings).
+              hard: under + clearanceUnder(other, kind, true) + slab,
+              halfSpan, other, kind, x, z,
+            });
           }
         }
       }
@@ -1297,13 +1590,25 @@ export class GameWorld {
       }
       const heights = deckProfile(denseLengths, nodes.get(bridge.ends[0]).height, nodes.get(bridge.ends[1]).height, minimums, 12, deckMaxGrade(way, bridge.rail));
       heightsByWay.set(way, { points: dense, heights });
+      // Crossings the deck could not clear: what passes beneath is lowered (clearanceCuttings).
+      const deficits = [];
+      for (const minimum of minimums) {
+        // Only roads and railways are taken down; a path keeps to the ground beside them.
+        if (!minimum.other || minimum.other.bridge || minimum.kind === "water" || (minimum.kind === "road" && NON_DRIVEABLE_WAY_TYPES.has(minimum.other.type))) continue;
+        let k = 1;
+        while (k < denseLengths.length - 1 && denseLengths[k] < minimum.at) k++;
+        const span = denseLengths[k] - denseLengths[k - 1] || 1;
+        const deckThere = heights[k - 1] + (heights[k] - heights[k - 1]) * Math.max(0, Math.min(1, (minimum.at - denseLengths[k - 1]) / span));
+        const deficit = minimum.hard - deckThere;
+        if (deficit > 0.15) deficits.push({ way: minimum.other, kind: minimum.kind, x: minimum.x, z: minimum.z, depth: deficit + 0.1, deckHalfWidth: bridgeHalfWidth(way, bridge.rail) + BRIDGE.cornice });
+      }
       // Ground under the deck stays below the slab, rising to the deck at an end on the ground.
       const depth = slab + 0.3;
       const denseTotal = denseLengths.at(-1);
       const startOnGround = groundNodes.has(bridge.ends[0]);
       const endOnGround = groundNodes.has(bridge.ends[1]);
       const cuts = denseLengths.map((at) => depth * Math.min(1, startOnGround ? at / 6 : 1, endOnGround ? (denseTotal - at) / 6 : 1));
-      decks.push({ way, points: dense, heights, cuts, layer, halfWidth: bridgeHalfWidth(way, bridge.rail) + BRIDGE.cornice });
+      decks.push({ way, points: dense, heights, cuts, layer, halfWidth: bridgeHalfWidth(way, bridge.rail) + BRIDGE.cornice, deficits });
     }
     return decks;
   }
@@ -4382,7 +4687,10 @@ export class GameWorld {
     const concrete = [];
     const steel = [];
     const guardRail = [];
+    // Colliders: deck surfaces (the car rides on surfaceHeight; kept for other bodies) and
+    // walls (railings), which the car does collide with.
     const collider = [];
+    const walls = [];
     // Depth of the deck top, drawn before the painted ground layers: the paint on the deck
     // stays visible above it, while from above it hides what lies under the deck (the slab
     // underside, a road beneath) and from below the paint on the deck.
@@ -4391,9 +4699,10 @@ export class GameWorld {
     const groundRoads = this.levelNetworks?.get(0) ?? null;
     const quad = (target, a, b, c, d) => target.push(...a, ...b, ...c, ...a, ...c, ...d);
     // Vertical box bar along consecutive samples: `bottom`/`top` relative to each deck height.
-    const bar = (target, samples, offset, width, bottom, top) => {
+    const bar = (target, samples, offset, width, bottom, top, skip = null) => {
       for (let index = 1; index < samples.length; index++) {
         const [a, b] = [samples[index - 1], samples[index]];
+        if (skip?.(a, b)) continue;
         const at = (s, side, y) => [s.x + s.nx * (offset + side * width / 2), s.deck + y, s.z + s.nz * (offset + side * width / 2)];
         quad(target, at(a, -1, bottom), at(b, -1, bottom), at(b, -1, top), at(a, -1, top));
         quad(target, at(a, 1, bottom), at(b, 1, bottom), at(b, 1, top), at(a, 1, top));
@@ -4432,6 +4741,11 @@ export class GameWorld {
         const outer = halfWidth + BRIDGE.cornice;
         const top = BRIDGE.corniceHeight;
         const slab = bridgeSlab(way, isRail);
+        // Where another carriageway of this level merges (a slip road joining a viaduct), the
+        // edge of this deck lies on that carriageway: no cornice, railing or wall there.
+        const network = isRail ? null : this.levelNetworks?.get(level);
+        const merged = (s, offset) => !!network && network.distance(s.x + s.nx * offset, s.z + s.nz * offset) < -0.3;
+        const mergedSide = (side) => (a, b) => merged(a, side * (halfWidth + BRIDGE.cornice)) || merged(b, side * (halfWidth + BRIDGE.cornice));
         // Slab edge and underside reach down to the slab depth, never below the ground.
         const under = (s, offset) => Math.min(s.deck + top, Math.max(s.deck - slab, groundAt(s.x + s.nx * offset, s.z + s.nz * offset)));
         // Transition plates: where the deck ends on the ground, its collider runs on 3 m and
@@ -4450,15 +4764,18 @@ export class GameWorld {
           for (const side of [-1, 1]) {
             const inner = side * (halfWidth - 0.05);
             const edge = side * outer;
-            quad(concrete, at(a, inner, a.deck + ROAD_SURFACE_Y - 0.03), at(b, inner, b.deck + ROAD_SURFACE_Y - 0.03), at(b, inner, b.deck + top), at(a, inner, a.deck + top));
-            quad(concrete, at(a, inner, a.deck + top), at(b, inner, b.deck + top), at(b, edge, b.deck + top), at(a, edge, a.deck + top));
-            quad(concrete, at(a, edge, a.deck + top), at(b, edge, b.deck + top), at(b, edge, under(b, edge)), at(a, edge, under(a, edge)));
+            const open = mergedSide(side)(a, b);
+            if (!open) {
+              quad(concrete, at(a, inner, a.deck + ROAD_SURFACE_Y - 0.03), at(b, inner, b.deck + ROAD_SURFACE_Y - 0.03), at(b, inner, b.deck + top), at(a, inner, a.deck + top));
+              quad(concrete, at(a, inner, a.deck + top), at(b, inner, b.deck + top), at(b, edge, b.deck + top), at(a, edge, a.deck + top));
+              quad(concrete, at(a, edge, a.deck + top), at(b, edge, b.deck + top), at(b, edge, under(b, edge)), at(a, edge, under(a, edge)));
+            }
             // Collider: deck to the railing, and the railing as a wall.
             // At the deck height itself, like the ground heightfield under the roads it continues.
             quad(collider, at(a, 0, a.deck), at(b, 0, b.deck), at(b, edge, b.deck), at(a, edge, a.deck));
             const paved = side * Math.max(0.5, halfWidth - 0.15);
             quad(deckDepth, at(a, 0, a.deck), at(b, 0, b.deck), at(b, paved, b.deck), at(a, paved, a.deck));
-            quad(collider, at(a, edge, a.deck), at(b, edge, b.deck), at(b, edge, b.deck + top + BRIDGE.railing), at(a, edge, a.deck + top + BRIDGE.railing));
+            if (!open) quad(walls, at(a, edge, a.deck), at(b, edge, b.deck), at(b, edge, b.deck + top + BRIDGE.railing), at(a, edge, a.deck + top + BRIDGE.railing));
           }
           // Underside, where the ground has fallen away below the slab.
           if (Math.max(a.deck - groundAt(a.x, a.z), b.deck - groundAt(b.x, b.z)) > slab) {
@@ -4474,22 +4791,26 @@ export class GameWorld {
             bar(steel, samples, side * (halfWidth + 0.2), 0.2, -slab + 0.1, top + 1.0);
             continue;
           }
+          const skip = mergedSide(side);
+          // The guard rail stands inside the edge: it stops a little earlier at a merge.
+          const skipRail = (a, b) => skip(a, b) || merged(a, side * (halfWidth + 3)) || merged(b, side * (halfWidth + 3));
           if (MAJOR_BRIDGE_ROADS.has(way.type)) {
             // Guard rail (bariera) along the carriageway edge, on posts every 2 m.
             const rail = side * (halfWidth - 0.35);
-            bar(guardRail, samples, rail, 0.1, ROAD_SURFACE_Y + 0.45, ROAD_SURFACE_Y + 0.78);
+            bar(guardRail, samples, rail, 0.1, ROAD_SURFACE_Y + 0.45, ROAD_SURFACE_Y + 0.78, skipRail);
             samples.forEach((s, index) => {
-              if (index % 2 === 0) box(guardRail, { x: s.x + s.nx * (rail - side * 0.12), z: s.z + s.nz * (rail - side * 0.12) }, { x: s.dx, z: s.dz }, 0.1, 0.12, s.deck + ROAD_SURFACE_Y, s.deck + ROAD_SURFACE_Y + 0.75);
+              if (index % 2 === 0 && !skipRail(s, s)) box(guardRail, { x: s.x + s.nx * (rail - side * 0.12), z: s.z + s.nz * (rail - side * 0.12) }, { x: s.dx, z: s.dz }, 0.1, 0.12, s.deck + ROAD_SURFACE_Y, s.deck + ROAD_SURFACE_Y + 0.75);
             });
           }
-          bar(steel, samples, offset, 0.07, top + BRIDGE.railing - 0.06, top + BRIDGE.railing);
-          bar(steel, samples, offset, 0.05, top + 0.45, top + 0.5);
+          bar(steel, samples, offset, 0.07, top + BRIDGE.railing - 0.06, top + BRIDGE.railing, skip);
+          bar(steel, samples, offset, 0.05, top + 0.45, top + 0.5, skip);
           let travelled = BRIDGE.postSpacing;
           for (let index = 0; index < samples.length; index++) {
             if (index > 0) travelled += Math.hypot(samples[index].x - samples[index - 1].x, samples[index].z - samples[index - 1].z);
             if (travelled < BRIDGE.postSpacing && index < samples.length - 1) continue;
             travelled = 0;
             const s = samples[index];
+            if (skip(s, s)) continue;
             box(steel, { x: s.x + s.nx * offset, z: s.z + s.nz * offset }, { x: s.dx, z: s.dz }, 0.08, 0.08, s.deck + top, s.deck + top + BRIDGE.railing);
           }
         }
@@ -4581,7 +4902,14 @@ export class GameWorld {
       this.physics?.addTrimesh?.(
         new Float32Array(collider),
         Uint32Array.from({ length: collider.length / 3 }, (_, index) => index),
-        { friction: 0, restitution: 0 }
+        { friction: 0, restitution: 0, ground: true }
+      );
+    }
+    if (walls.length) {
+      this.physics?.addTrimesh?.(
+        new Float32Array(walls),
+        Uint32Array.from({ length: walls.length / 3 }, (_, index) => index),
+        { friction: 0.1, restitution: 0 }
       );
     }
   }

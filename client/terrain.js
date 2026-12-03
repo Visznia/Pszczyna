@@ -17,6 +17,9 @@ const DETAIL_FEATHER = 12;
 const BRIDGE_CELL = 32;
 // A restored embankment slopes down to the ground over this many metres beside its crown.
 const FILL_SLOPE = 6;
+// Ground lowered under a deck (cuts) eases back to the model over this many metres beside it,
+// so a road passing beneath has no step at the deck edge.
+const CUT_FEATHER = 4;
 
 function smoothstep(edge0, edge1, value) {
   const t = Math.max(0, Math.min(1, (value - edge0) / (edge1 - edge0)));
@@ -115,33 +118,42 @@ export function createTerrain(meta, samples, detailSamples = null) {
       cut,
       // Whether (x, z) lies abreast of the segment (not beyond one of its ends).
       abreast: along >= -0.02 && along <= 1.02,
+      before: along < 0,
     };
   }
 
-  // --- embankments over underpasses ----------------------------------------------------------
+  // --- embankments and cuttings -------------------------------------------------------------
   // The terrain model has bridges removed, including the short ones that carry a road over an
   // underpass (OSM: the way beneath is a tunnel): the road above would dip into a pit. Fills
-  // restore the embankment crown (`halfWidth` either side) with slopes beside it.
+  // restore the embankment crown (`halfWidth` either side) with slopes beside it. A fill with
+  // `lower` is a cutting instead: it only lowers the ground (a road taken down under a bridge
+  // too low for it). `slope` (m) overrides the width of the side slopes.
   const fillGrid = new Map();
 
-  /** Registers fills: { points, heights, halfWidth } along the road over each underpass. */
+  /** Registers fills: { points, heights, halfWidth, slope?, lower?, openStart? } along a road. */
   function setFills(fills) {
     fillGrid.clear();
     if (flat) return;
     for (const fill of fills) {
-      if (fill.points.length >= 2) addSegments(fillGrid, fill, fill.points, fill.halfWidth + FILL_SLOPE);
+      if (fill.points.length >= 2) addSegments(fillGrid, fill, fill.points, fill.halfWidth + (fill.slope ?? FILL_SLOPE));
     }
   }
 
   function filledHeight(x, z, ground) {
-    let height = ground;
+    let raised = ground;
+    let lowered = Infinity;
     for (const { deck: fill, index } of fillGrid.get(`${Math.floor(x / BRIDGE_CELL)}:${Math.floor(z / BRIDGE_CELL)}`) ?? []) {
-      const { distance, height: crown } = onSegment(fill, index, x, z);
-      if (crown <= ground || distance > fill.halfWidth + FILL_SLOPE) continue;
-      const weight = 1 - smoothstep(fill.halfWidth, fill.halfWidth + FILL_SLOPE, distance);
-      height = Math.max(height, ground + (crown - ground) * weight);
+      const { distance, height: crown, before } = onSegment(fill, index, x, z);
+      // An approach fill begins at the bridge end: nothing of it reaches back under the deck.
+      if (fill.openStart && index === 1 && before) continue;
+      const slope = fill.slope ?? FILL_SLOPE;
+      if (distance > fill.halfWidth + slope || (fill.lower ? crown >= ground : crown <= ground)) continue;
+      const weight = 1 - smoothstep(fill.halfWidth, fill.halfWidth + slope, distance);
+      const height = ground + (crown - ground) * weight;
+      if (fill.lower) lowered = Math.min(lowered, height);
+      else raised = Math.max(raised, height);
     }
-    return height;
+    return Math.min(raised, lowered);
   }
 
   // --- bridges -------------------------------------------------------------------------
@@ -161,7 +173,7 @@ export function createTerrain(meta, samples, detailSamples = null) {
       const { points, heights, halfWidth, layer = 1, cuts = null } = bridge;
       if (points.length < 2) continue;
       const deck = { points, heights, cuts, layer, halfWidth, reach: halfWidth + 1, way: bridge.way ?? null };
-      addSegments(bridgeGrid, deck, points, deck.reach);
+      addSegments(bridgeGrid, deck, points, Math.max(deck.reach, cuts ? halfWidth + CUT_FEATHER : 0));
     }
   }
 
@@ -171,7 +183,9 @@ export function createTerrain(meta, samples, detailSamples = null) {
       if (!deck.cuts) continue;
       // Only abreast of the deck: beyond its end the approach road is not cut.
       const { distance, height: top, cut, abreast } = onSegment(deck, index, x, z);
-      if (abreast && distance <= deck.halfWidth) height = Math.min(height, top - cut);
+      if (!abreast || distance >= deck.halfWidth + CUT_FEATHER || top - cut >= ground) continue;
+      const weight = 1 - smoothstep(deck.halfWidth, deck.halfWidth + CUT_FEATHER, distance);
+      height = Math.min(height, ground + (top - cut - ground) * weight);
     }
     return height;
   }
@@ -203,26 +217,70 @@ export function createTerrain(meta, samples, detailSamples = null) {
 
 /**
  * Deck heights along a bridge way: a straight line from `startHeight` to `endHeight` over the
- * cumulative `lengths`, raised by a parabolic crest (a vertical curve) just enough to meet
- * every `minimum` ({ at: distance along, height }), e.g. the clearance over a road beneath.
- * The crest is limited to `maxRise` metres and so that the deck is nowhere steeper than
- * `maxGrade` (the steepest point of line + parabola is at an end): where the data leave too
- * little room (a short bridge low over a road), the deck stays lower rather than turn into a
- * ramp no vehicle could take.
+ * cumulative `lengths`, raised just enough to meet every `minimum` ({ at: distance along,
+ * height, halfSpan? }), e.g. the clearance over a road beneath.
+ *
+ * Where it fits, the raise is one parabolic crest (a vertical curve) over the whole deck. The
+ * crest is limited to `maxRise` metres and so that the deck is nowhere steeper than `maxGrade`
+ * (the steepest point of line + parabola is at an end). When the parabola cannot make it (a
+ * crossing near one end, a short or steep deck), the deck instead climbs from both ends at
+ * the grade limit to a level stretch over each crossing (`halfSpan` either side), with the
+ * corners rounded off: that clears much more than the parabola could. Where the data leave
+ * too little room even so, the deck stays lower rather than turn into a ramp no vehicle could
+ * take (the caller lowers what passes beneath, see GameWorld.clearanceCuttings).
  */
 export function deckProfile(lengths, startHeight, endHeight, minimums = [], maxRise = 12, maxGrade = Infinity) {
   const total = lengths.at(-1) || 1;
   const line = (distance) => startHeight + (endHeight - startHeight) * (distance / total);
+  const lineGrade = Math.abs(endHeight - startHeight) / total;
   let rise = 0;
   for (const { at, height } of minimums) {
     const u = Math.max(0.1, Math.min(0.9, at / total));
     rise = Math.max(rise, (height - line(at)) / (4 * u * (1 - u)));
   }
-  rise = Math.min(maxRise, rise, Math.max(0, (maxGrade - Math.abs(endHeight - startHeight) / total) * total / 4));
-  return lengths.map((distance) => {
+  const gradeRoom = Math.max(0, (maxGrade - lineGrade) * total / 4);
+  const parabola = (limit) => lengths.map((distance) => {
     const u = distance / total;
-    return line(distance) + rise * 4 * u * (1 - u);
+    return line(distance) + limit * 4 * u * (1 - u);
   });
+  if (rise <= Math.min(maxRise, gradeRoom) + 1e-9 || !Number.isFinite(maxGrade)) {
+    return parabola(Math.min(maxRise, rise, gradeRoom));
+  }
+  // Grade-limited ramps up to level stretches over the crossings. The ramps use a little less
+  // than the limit, leaving room for the rounding.
+  const ramp = maxGrade * 0.85;
+  const envelope = lengths.map((distance) => {
+    let need = -Infinity;
+    for (const { at, height, halfSpan = 4 } of minimums) {
+      need = Math.max(need, height - ramp * Math.max(0, Math.abs(distance - at) - halfSpan));
+    }
+    const reachable = Math.min(startHeight + ramp * distance, endHeight + ramp * (total - distance));
+    return Math.max(line(distance), Math.min(need, reachable, line(distance) + maxRise));
+  });
+  // Round the corners (vertical curves): a few passes of a short moving average, ends fixed.
+  let heights = envelope;
+  const radius = 10;
+  for (let pass = 0; pass < 3; pass++) {
+    heights = heights.map((height, index) => {
+      if (index === 0 || index === heights.length - 1) return height;
+      let sum = 0;
+      let weights = 0;
+      for (let k = index; k >= 0 && lengths[index] - lengths[k] <= radius; k--) {
+        const weight = 1 - (lengths[index] - lengths[k]) / (radius + 1e-9);
+        sum += heights[k] * weight;
+        weights += weight;
+      }
+      for (let k = index + 1; k < heights.length && lengths[k] - lengths[index] <= radius; k++) {
+        const weight = 1 - (lengths[k] - lengths[index]) / (radius + 1e-9);
+        sum += heights[k] * weight;
+        weights += weight;
+      }
+      return sum / weights;
+    });
+  }
+  // The parabola may still be the better deck in places (never lower than what it gives).
+  const fallback = parabola(Math.min(maxRise, rise, gradeRoom));
+  return heights.map((height, index) => Math.max(height, fallback[index]));
 }
 
 /** Loads terrain.json / terrain.bin (+ the 1 m patches) next to `baseUrl`; flat when missing. */

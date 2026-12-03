@@ -7,16 +7,18 @@ import RAPIER from "@dimforge/rapier3d-compat";
 // Car binds keyboard listeners on construction; give it inert ones outside the browser.
 globalThis.addEventListener ??= () => {};
 globalThis.document ??= { addEventListener: () => {} };
-const { Car } = await import("../client/car.js");
+const { Car, GROUND_COLLISION_GROUPS } = await import("../client/car.js");
 
 const config = JSON.parse(readFileSync(new URL("../public/config/game.json", import.meta.url), "utf8")).car;
 await RAPIER.init();
 const STEP = 1 / 60;
 
-function createCar() {
+function createCar(groundHeight = () => 0) {
   const world = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
-  world.createCollider(RAPIER.ColliderDesc.cuboid(5000, 0.05, 5000).setTranslation(0, -0.05, 0).setFriction(0));
-  const car = new Car(new THREE.Scene(), world, { x: 0, z: 0, heading: 0 }, config);
+  // Like the game's terrain colliders: in the ground group, which the car's body ignores.
+  world.createCollider(RAPIER.ColliderDesc.cuboid(5000, 0.05, 5000).setTranslation(0, -0.05, 0).setFriction(0)
+    .setCollisionGroups(GROUND_COLLISION_GROUPS));
+  const car = new Car(new THREE.Scene(), world, { x: 0, z: 0, heading: 0 }, config, groundHeight);
   car.modelReady.catch(() => {}); // no GLB loading in Node
   const run = (seconds, keys, sample) => {
     car.keys.clear();
@@ -34,7 +36,7 @@ function createCar() {
     return Math.hypot(velocity.x, velocity.z);
   };
   run(0.5, []); // settle on the ground
-  return { car, run, speed };
+  return { car, run, speed, world };
 }
 
 test("engine power gives a plausible 0–100 km/h time and a top speed below the limit", () => {
@@ -139,4 +141,70 @@ test("driving options from the settings: speed limiter, engine power and stabili
   const withAssist = yawAfterSwerve(true);
   const without = yawAfterSwerve(false);
   assert.ok(withAssist < without, "stability assist does not reduce sliding");
+});
+
+// Heading 0 drives towards -z.
+test("bumps in the road neither stop the car nor throw it about", () => {
+  const flat = createCar();
+  flat.run(6, ["KeyW"]);
+  const bumpy = createCar((x, z) => 0.06 * Math.sin(z * 2.1) + 0.04 * Math.sin(x * 3.7));
+  let lowest = Infinity;
+  let highest = -Infinity;
+  bumpy.run(6, ["KeyW"], () => {
+    const y = bumpy.car.body.translation().y;
+    lowest = Math.min(lowest, y);
+    highest = Math.max(highest, y);
+  });
+  assert.ok(bumpy.speed() > flat.speed() * 0.95, `${(bumpy.speed() * 3.6).toFixed(0)} vs ${(flat.speed() * 3.6).toFixed(0)} km/h`);
+  assert.ok(lowest > 0.3 && highest < 0.9, `body between ${lowest.toFixed(2)} and ${highest.toFixed(2)} m`);
+});
+
+test("the car climbs a grade slower, follows it up and holds on it when stopped", () => {
+  const flat = createCar();
+  flat.run(5, ["KeyW"]);
+  const grade = 0.08;
+  const hill = createCar((x, z) => -z * grade);
+  hill.run(5, ["KeyW"]);
+  const position = hill.car.body.translation();
+  assert.ok(hill.speed() < flat.speed() * 0.97, "uphill is no slower");
+  assert.ok(Math.abs(position.y - (-position.z * grade + hill.car.rideHeight)) < 0.15, "the body follows the slope");
+  assert.ok(hill.car.surfacePitch > 0.07, "nose up on the way up");
+  hill.run(6, ["KeyS"], () => hill.speed() < 0.2);
+  hill.run(3, []);
+  assert.ok(hill.speed() < 0.3, "auto hold on the slope");
+});
+
+test("a step or a wall of earth stops the car, a kerb does not", () => {
+  const wall = createCar((x, z) => (z < -20 ? 1.2 : 0));
+  wall.run(6, ["KeyW"]);
+  const stopped = wall.car.body.translation();
+  assert.ok(stopped.z > -20, `drove into the step to z = ${stopped.z.toFixed(1)}`);
+  assert.ok(stopped.y < 1, "and did not climb it");
+  const kerb = createCar((x, z) => (z < -20 ? 0.12 : 0));
+  kerb.run(6, ["KeyW"]);
+  assert.ok(kerb.car.body.translation().z < -40, "a kerb is driven over");
+  assert.ok(Math.abs(kerb.car.body.translation().y - 0.12 - kerb.car.rideHeight) < 0.1);
+});
+
+test("over a sharp crest the car leaves the ground and lands again", () => {
+  // Level, then falling away at 30 % from z = -40.
+  const crest = createCar((x, z) => (z < -40 ? (z + 40) * 0.3 : 0));
+  let airborne = false;
+  crest.run(8, ["KeyW"], () => {
+    const { y, z } = crest.car.body.translation();
+    const ground = z < -40 ? (z + 40) * 0.3 : 0;
+    if (y - crest.car.rideHeight - ground > 0.3) airborne = true;
+  });
+  const { y, z } = crest.car.body.translation();
+  assert.ok(airborne, "never left the ground");
+  assert.ok(Math.abs(y - crest.car.rideHeight - (z + 40) * 0.3) < 0.2, "landed on the slope");
+});
+
+test("walls (buildings, railings) still stop the car; the ground colliders do not", () => {
+  const { car, run, world } = createCar();
+  // A wall across the road 30 m ahead, in the default (wall) collision groups.
+  world.createCollider(RAPIER.ColliderDesc.cuboid(10, 3, 0.5).setTranslation(0, 3, -30));
+  run(8, ["KeyW"]);
+  const { z } = car.body.translation();
+  assert.ok(z > -30 + 0.5 && z < -25, `car at z = ${z.toFixed(1)}`);
 });
