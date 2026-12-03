@@ -2,11 +2,11 @@
   "source": "GUGiK, Numeryczny Model Terenu (NMT, PL-KRON86-NH), usługa WCS",
   "license": "Dane GUGiK udostępniane bezpłatnie (art. 40a ustawy Prawo geodezyjne i kartograficzne)",
   "cellSize": 10,
-  "x0": -7030,
-  "z0": -17800,
-  "width": 1953,
-  "height": 2094,
-  "baseHeight": 249.85,
+  "x0": -15700,
+  "z0": -15500,
+  "width": 3012,
+  "height": 2676,
+  "baseHeight": 272.87,
   "scale": 0.01,
   "file": "terrain.bin",
   "detail": {
@@ -14,102 +14,165 @@
     "file": "terrain-detail.bin",
     "patches": [
       {
-        "x0": 1016,
-        "z0": 295,
+        "x0": 2946,
+        "z0": 2818,
         "width": 195,
         "height": 405,
         "offset": 0
       },
       {
-        "x0": 1043,
-        "z0": -620,
-        "width": 207,
-        "height": 241,
+        "x0": 2972,
+        "z0": 1904,
+        "width": 208,
+        "height": 240,
         "offset": 78975
       },
       {
-        "x0": 955,
-        "z0": -1137,
-        "width": 267,
+        "x0": 2885,
+        "z0": 1386,
+        "width": 266,
         "height": 220,
-        "offset": 128862
+        "offset": 128895
       },
       {
-        "x0": -731,
-        "z0": -1138,
+        "x0": 1199,
+        "z0": 1385,
         "width": 1038,
         "height": 644,
-        "offset": 187602
+        "offset": 187415
       },
       {
-        "x0": 324,
-        "z0": -978,
+        "x0": 2254,
+        "z0": 1546,
         "width": 409,
         "height": 260,
-        "offset": 856074
+        "offset": 855887
       },
       {
-        "x0": -1001,
-        "z0": -143,
+        "x0": 930,
+        "z0": 2380,
         "width": 165,
         "height": 170,
-        "offset": 962414
+        "offset": 962227
       },
       {
-        "x0": 27,
-        "z0": 33,
+        "x0": 1957,
+        "z0": 2557,
         "width": 238,
         "height": 254,
-        "offset": 990464
+        "offset": 990277
       },
       {
-        "x0": -1132,
-        "z0": -783,
+        "x0": 798,
+        "z0": 1741,
         "width": 233,
-        "height": 250,
-        "offset": 1050916
+        "height": 249,
+        "offset": 1050729
       },
       {
-        "x0": -899,
-        "z0": -1280,
-        "width": 106,
+        "x0": 1031,
+        "z0": 1243,
+        "width": 107,
         "height": 85,
-        "offset": 1109166
+        "offset": 1108746
       },
       {
-        "x0": -1245,
-        "z0": -411,
+        "x0": 685,
+        "z0": 2113,
         "width": 162,
-        "height": 168,
-        "offset": 1118176
+        "height": 167,
+        "offset": 1117841
       },
       {
-        "x0": 680,
-        "z0": -432,
-        "width": 182,
+        "x0": 2610,
+        "z0": 2092,
+        "width": 181,
         "height": 170,
-        "offset": 1145392
+        "offset": 1144895
       },
       {
-        "x0": -92,
-        "z0": 671,
+        "x0": 1838,
+        "z0": 3194,
         "width": 169,
         "height": 163,
-        "offset": 1176332
+        "offset": 1175665
       },
       {
-        "x0": 1008,
-        "z0": -1248,
-        "width": 99,
+        "x0": 2938,
+        "z0": 1276,
+        "width": 98,
         "height": 87,
-        "offset": 1203879
+        "offset": 1203212
       },
       {
-        "x0": 702,
-        "z0": -659,
+        "x0": 2632,
+        "z0": 1864,
         "width": 199,
-        "height": 179,
-        "offset": 1212492
+        "height": 180,
+        "offset": 1211738
+      },
+      {
+        "x0": -469,
+        "z0": -2688,
+        "width": 178,
+        "height": 170,
+        "offset": 1247558
+      },
+      {
+        "x0": -1325,
+        "z0": -2893,
+        "width": 165,
+        "height": 170,
+        "offset": 1277818
+      },
+      {
+        "x0": -1369,
+        "z0": -594,
+        "width": 183,
+        "height": 211,
+        "offset": 1305868
+      },
+      {
+        "x0": 157,
+        "z0": -2195,
+        "width": 165,
+        "height": 168,
+        "offset": 1344481
+      },
+      {
+        "x0": 303,
+        "z0": -868,
+        "width": 181,
+        "height": 163,
+        "offset": 1372201
+      },
+      {
+        "x0": -1508,
+        "z0": -2830,
+        "width": 170,
+        "height": 164,
+        "offset": 1401704
+      },
+      {
+        "x0": -1645,
+        "z0": -445,
+        "width": 136,
+        "height": 117,
+        "offset": 1429584
+      },
+      {
+        "x0": -1751,
+        "z0": -3438,
+        "width": 164,
+        "height": 167,
+        "offset": 1445496
+      },
+      {
+        "x0": 488,
+        "z0": -1866,
+        "width": 166,
+        "height": 164,
+        "offset": 1472884
       }
     ]
   }
