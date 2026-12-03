@@ -1,1 +1,0 @@
-{"buildings":[],"trees":[],"pois":[{"kind":"crossing","name":null,"lon":18.9909182,"lat":50.1166597},{"kind":"traffic_signals","name":null,"lon":18.990639,"lat":50.116791,"approaches":[{"dx":0.806,"dz":0.591,"width":6.5,"oneway":true,"back":0}]}],"obstacles":[]}

@@ -1,10 +1,7 @@
-# Builds the game as a static site (no OSM editor, it needs the Express server) and
-# publishes it to GitHub Pages. In the repository: Settings → Pages → Source: GitHub Actions.
 name: GitHub Pages
 
 on:
   push:
-    # The repository's default branch (and main, should the work move there).
     branches: [graphics-overhaul, main]
   workflow_dispatch:
 
@@ -21,7 +18,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      # The map-viewer submodule is not part of the game.
       - uses: actions/checkout@v4
         with:
           submodules: false
