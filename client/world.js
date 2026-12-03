@@ -2,8 +2,10 @@ import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { TEXTURE_NAMES } from "./textures.js";
-import { buildRoadNetwork } from "./roadNetwork.js";
+import { buildRoadNetwork, simplifyPolyline } from "./roadNetwork.js";
 import { applyMaterialShader } from "./materialShaders.js";
+import { FLAT_TERRAIN, loadTerrain } from "./terrain.js";
+import { buildPlots, findMedianRails, gateInterval, isDualCarriagewayCandidate } from "./roadsideDetails.js";
 
 const TREE_MODEL_URLS = {
   oak: new URL("../models/trees/oak.glb", import.meta.url).href,
@@ -81,6 +83,12 @@ const LAWN_TINTS = {
   religious: 0xe8ecdc,
 };
 
+// Land uses outside towns: grass grows wild there and roads have no kerbs.
+const RURAL_AREA_KINDS = new Set(["farmland", "grass", "forest", "wetland", "orchard", "allotments", "farmyard"]);
+// How wild the grass grows by land use where it is not decided case by case (0 = mown).
+const WILD_GRASS_BY_KIND = { orchard: 0.45, allotments: 0.3, cemetery: 0.1, recreation: 0.05 };
+const FIELD_MARGIN_WIDTH = 2.2;
+
 const TEXTURED_AREA_KINDS = new Set([
   "grass", "park", "forest", "recreation", "cemetery", "residential", "education",
   "orchard", "allotments", "religious",
@@ -147,8 +155,10 @@ export const GROUND_ORDER = {
 };
 
 export function makeGroundLayer(mesh, order) {
+  mesh.userData.groundLayer = true;
   for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
-    material.depthTest = false;
+    // Painted in order without writing depth; the test is against the terrain depth only.
+    material.depthTest = true;
     material.depthWrite = false;
     material.polygonOffset = false;
   }
@@ -157,6 +167,8 @@ export function makeGroundLayer(mesh, order) {
   return mesh;
 }
 const WORLD_RENDER_CHUNK_SIZE = 512;
+// The terrain depth pass lies this far below the ground (deeper than any ditch).
+const TERRAIN_DEPTH_DROP = 0.8;
 
 const ROAD_SURFACES = {
   cobblestone: 0x8c877d,
@@ -191,6 +203,52 @@ const DEFAULT_SPEED_LIMITS = {
   motorway_link: 140,
 };
 
+/** Carriageway surface height and the grid the road field is sampled on (m). */
+const ROAD_SURFACE_Y = 0.13;
+// Bridge structure (m): cornice (gzyms) beyond the deck edge and its height above the deck,
+// slab depth under the deck, railing height above the cornice, posts spacing.
+const BRIDGE = { cornice: 0.45, corniceHeight: 0.22, slab: 0.75, railing: 1.05, postSpacing: 2 };
+
+/** Half width of a bridge deck: the carriageway, path or track bed it carries. */
+export function bridgeHalfWidth(way, isRail = false) {
+  if (isRail) return 2;
+  return Math.max(1, (way.width ?? (NON_DRIVEABLE_WAY_TYPES.has(way.type) ? 1.8 : 4)) / 2);
+}
+const ROAD_GRID_STEP = 0.5;
+const NO_KERB_WAY_TYPES = new Set(["motorway", "motorway_link", "construction", "raceway"]);
+const UNPAVED_SURFACES = new Set([
+  "unpaved", "gravel", "fine_gravel", "compacted", "ground", "dirt", "earth", "grass", "mud", "sand", "pebblestone",
+]);
+
+/** Land use where detached houses do not get fenced gardens. */
+const NO_PLOT_AREA_KINDS = new Set([
+  "commercial", "industrial", "retail", "education", "religious", "cemetery", "parking", "park", "forest",
+  "playground", "recreation", "plaza", "construction", "water", "wetland",
+]);
+/** Open areas a garden fence never runs through. */
+const NO_FENCE_AREA_KINDS = new Set(["park", "parking", "forest", "playground", "cemetery", "plaza", "recreation"]);
+const PICKET_COLORS = [0x7a5a3c, 0x9a7b55, 0x5f4a36, 0xd9d5c8, 0x8c6f4e];
+const PANEL_COLORS = [0x3a3d40, 0x3e5643, 0x55595c, 0x2f3134];
+const FENCE_POST_COLORS = [0x8f5a44, 0xa19d94, 0x7f6f62];
+
+/** Parameter interval [t0, t1] of segment a→b inside a rectangle, or null. */
+function clipSegmentToRect(a, b, rect) {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = b.x - a.x;
+  const dz = b.z - a.z;
+  for (const [p, q] of [[-dx, a.x - rect.minX], [dx, rect.maxX - a.x], [-dz, a.z - rect.minZ], [dz, rect.maxZ - a.z]]) {
+    if (Math.abs(p) < 1e-12) {
+      if (q < 0) return null;
+      continue;
+    }
+    const r = q / p;
+    if (p < 0) t0 = Math.max(t0, r);
+    else t1 = Math.min(t1, r);
+  }
+  return t0 < t1 ? [t0, t1] : null;
+}
+
 const WALKABLE_WAY_TYPES = new Set([
   "footway",
   "pedestrian",
@@ -200,6 +258,12 @@ const WALKABLE_WAY_TYPES = new Set([
   "bridleway",
   "platform",
 ]);
+
+// Country roads: ditches along kerbless edges and guide posts (U-1a) beside them.
+const COUNTRY_ROAD_TYPES = new Set(["primary", "secondary", "tertiary", "unclassified", "residential", "primary_link", "secondary_link", "tertiary_link"]);
+const DITCH_AREA_KINDS = new Set(["farmland", "grass", "forest", "wetland", "orchard"]);
+const DITCH = { inner: 0.9, centre: 1.9, outer: 2.9, depth: 0.5 };
+const GUIDE_POST_SPACING = 50;
 
 const OPEN_LANDSCAPE_AREA_KINDS = new Set([
   "park",
@@ -217,6 +281,74 @@ const OPEN_LANDSCAPE_AREA_KINDS = new Set([
   "plaza",
 ]);
 
+const IDENTITY_MATRIX = new THREE.Matrix4();
+
+/**
+ * Splits triangles until no horizontal edge is longer than `maxLength`, interpolating every
+ * attribute, so flat geometry can follow the terrain. Returns the geometry itself when nothing
+ * needs splitting (or it has material groups).
+ */
+export function tessellateGeometry(geometry, maxLength) {
+  if (geometry.groups.length > 1) return geometry;
+  const source = geometry.index ? geometry.toNonIndexed() : geometry;
+  const positions = source.attributes.position.array;
+  const limit = maxLength * maxLength;
+  const long = (i, j) => (positions[i * 3] - positions[j * 3]) ** 2 + (positions[i * 3 + 2] - positions[j * 3 + 2]) ** 2 > limit;
+  let needed = false;
+  for (let index = 0; index < source.attributes.position.count && !needed; index += 3) {
+    needed = long(index, index + 1) || long(index + 1, index + 2) || long(index + 2, index);
+  }
+  if (!needed) return geometry;
+  const names = Object.keys(source.attributes);
+  const attributes = names.map((name) => source.attributes[name]);
+  const output = names.map(() => []);
+  const vertex = (index) => attributes.map((attribute) => {
+    const size = attribute.itemSize;
+    return Array.from(attribute.array.subarray(index * size, index * size + size));
+  });
+  const mid = (a, b) => a.map((values, k) => values.map((value, c) => (value + b[k][c]) / 2));
+  const lengthSquared = (a, b) => (a[0][0] - b[0][0]) ** 2 + (a[0][2] - b[0][2]) ** 2;
+  const emit = (a, b, c, depth) => {
+    const ab = lengthSquared(a, b);
+    const bc = lengthSquared(b, c);
+    const ca = lengthSquared(c, a);
+    const longest = Math.max(ab, bc, ca);
+    if (longest <= limit || depth > 12) {
+      for (const v of [a, b, c]) v.forEach((values, k) => output[k].push(...values));
+      return;
+    }
+    if (longest === ab) {
+      const m = mid(a, b);
+      emit(a, m, c, depth + 1);
+      emit(m, b, c, depth + 1);
+    } else if (longest === bc) {
+      const m = mid(b, c);
+      emit(a, b, m, depth + 1);
+      emit(a, m, c, depth + 1);
+    } else {
+      const m = mid(c, a);
+      emit(a, b, m, depth + 1);
+      emit(m, b, c, depth + 1);
+    }
+  };
+  for (let index = 0; index < source.attributes.position.count; index += 3) {
+    emit(vertex(index), vertex(index + 1), vertex(index + 2), 0);
+  }
+  const result = new THREE.BufferGeometry();
+  names.forEach((name, k) => {
+    const attribute = attributes[k];
+    const Type = attribute.array.constructor;
+    result.setAttribute(name, new THREE.BufferAttribute(new Type(output[k]), attribute.itemSize, attribute.normalized));
+  });
+  result.userData = { ...geometry.userData };
+  return result;
+}
+
+function normalize2(x, z) {
+  const length = Math.hypot(x, z);
+  return length > 1e-9 ? { x: x / length, z: z / length } : { x: 0, z: 0 };
+}
+
 function deterministicUnit(seed) {
   const value = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
   return value - Math.floor(value);
@@ -224,6 +356,92 @@ function deterministicUnit(seed) {
 
 function chunkKeyFor(x, z) {
   return `${Math.floor(x / WORLD_RENDER_CHUNK_SIZE)}:${Math.floor(z / WORLD_RENDER_CHUNK_SIZE)}`;
+}
+
+/** Crop of a field (stable per polygon) and its row direction along the longest edge. */
+export function fieldCrop(outline) {
+  let longest = 0;
+  let dirX = 1;
+  let dirZ = 0;
+  let seed = 0;
+  for (let i = 0; i < outline.length; i++) {
+    const a = outline[i];
+    const b = outline[(i + 1) % outline.length];
+    const length = Math.hypot(b.x - a.x, b.z - a.z);
+    seed += a.x * 0.0131 + a.z * 0.0173;
+    if (length > longest) {
+      longest = length;
+      dirX = (b.x - a.x) / length;
+      dirZ = (b.z - a.z) / length;
+    }
+  }
+  const unit = deterministicUnit(seed);
+  // Cereal, rapeseed, maize, root crops / ploughland, hay meadow.
+  const weights = [0.32, 0.14, 0.2, 0.14, 0.2];
+  let crop = 0;
+  for (let sum = weights[0]; crop < weights.length - 1 && unit > sum; sum += weights[++crop]);
+  return { crop, dirX, dirZ, seed: deterministicUnit(seed + 7.3) };
+}
+
+/**
+ * Quads along a polygon's edges, `width` towards its inside (negative: outside), mitred at the
+ * corners. Only edges whose midpoint passes `keep` are returned: [[outer a, outer b, inner b, inner a]].
+ */
+export function polygonEdgeStrip(outline, width, keep = () => true) {
+  const count = outline.length;
+  if (count < 3) return [];
+  let area = 0;
+  for (let i = 0; i < count; i++) {
+    const a = outline[i];
+    const b = outline[(i + 1) % count];
+    area += a.x * b.z - b.x * a.z;
+  }
+  // Left of an edge (dz, -dx) points inside when the ring winds clockwise in (x, z).
+  const inward = (area < 0 ? 1 : -1) * Math.sign(width);
+  const distance = Math.abs(width);
+  const normals = outline.map((a, i) => {
+    const b = outline[(i + 1) % count];
+    const d = normalize2(b.x - a.x, b.z - a.z);
+    return { x: d.z * inward, z: -d.x * inward };
+  });
+  const inner = outline.map((point, i) => {
+    const n0 = normals[(i - 1 + count) % count];
+    const n1 = normals[i];
+    const mitre = normalize2(n0.x + n1.x, n0.z + n1.z);
+    const cos = Math.max(0.5, mitre.x * n1.x + mitre.z * n1.z);
+    return { x: point.x + (mitre.x * distance) / cos, z: point.z + (mitre.z * distance) / cos };
+  });
+  const quads = [];
+  for (let i = 0; i < count; i++) {
+    const j = (i + 1) % count;
+    const a = outline[i];
+    const b = outline[j];
+    if (Math.hypot(b.x - a.x, b.z - a.z) < 0.5) continue;
+    if (!keep((a.x + b.x) / 2, (a.z + b.z) / 2)) continue;
+    quads.push([a, b, inner[j], inner[i]]);
+  }
+  return quads;
+}
+
+/** Flat ground geometry from strip quads; with `fade` the inner side gets alpha 0. */
+function stripGeometry(quads, fade = false) {
+  const positions = [];
+  const uvs = [];
+  const colors = [];
+  for (const quad of quads) {
+    for (const index of [0, 1, 2, 0, 2, 3]) {
+      const point = quad[index];
+      positions.push(point.x, 0.02, point.z);
+      uvs.push(point.x, point.z);
+      if (fade) colors.push(1, 1, 1, index < 2 ? 0.85 : 0);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute("normal", new THREE.Float32BufferAttribute(new Float32Array(positions.length).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
+  geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+  if (fade) geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 4));
+  return geometry;
 }
 
 function pointsCenter(points) {
@@ -352,6 +570,83 @@ function signedFootprintArea(points) {
     sum += point.x * next.z - next.x * point.z;
   }
   return sum / 2;
+}
+
+/** Points every `step` metres along a polyline (ends kept); each carries the nearer vertex's way. */
+function resamplePolyline(points, step) {
+  const result = [];
+  for (let index = 1; index < points.length; index++) {
+    const a = points[index - 1];
+    const b = points[index];
+    const length = Math.hypot(b.x - a.x, b.z - a.z);
+    const count = Math.max(1, Math.ceil(length / step));
+    for (let k = 0; k < count; k++) {
+      const t = k / count;
+      result.push({ x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t, way: t < 0.5 ? a.way : b.way });
+    }
+  }
+  if (points.length) result.push(points.at(-1));
+  return result;
+}
+
+/**
+ * Guide post U-1a (1.1 m): white trapezoid section, black band near the top and a reflector on
+ * the face pointing +z (red for the right roadside, two white ones for the left).
+ */
+function guidePostGeometry(right) {
+  const colored = (geometry, rgb) => {
+    const colors = new Float32Array(geometry.attributes.position.count * 3);
+    for (let i = 0; i < colors.length; i += 3) colors.set(rgb, i);
+    geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    return geometry.toNonIndexed();
+  };
+  const white = [0.92, 0.92, 0.9];
+  const black = [0.03, 0.03, 0.03];
+  const parts = [
+    colored(new THREE.BoxGeometry(0.12, 0.84, 0.1).translate(0, 0.42, 0), white),
+    colored(new THREE.BoxGeometry(0.122, 0.2, 0.102).translate(0, 0.94, 0), black),
+    colored(new THREE.BoxGeometry(0.12, 0.06, 0.1).translate(0, 1.07, 0), white),
+  ];
+  if (right) {
+    parts.push(colored(new THREE.BoxGeometry(0.05, 0.12, 0.01).translate(0, 0.94, 0.055), [0.85, 0.08, 0.04]));
+  } else {
+    for (const y of [0.9, 0.98]) parts.push(colored(new THREE.BoxGeometry(0.045, 0.045, 0.01).translate(0, y, 0.055), [1, 1, 1]));
+  }
+  for (const part of parts) part.deleteAttribute("uv");
+  return mergeGeometries(parts, false);
+}
+
+/** Smooth value noise in [0, 1] with unit cell size. */
+export function valueNoise2(x, z) {
+  const ix = Math.floor(x);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+  const corner = (cx, cz) => deterministicUnit(cx * 157.31 + cz * 311.7 + 0.5);
+  const top = corner(ix, iz) + (corner(ix + 1, iz) - corner(ix, iz)) * ux;
+  const bottom = corner(ix, iz + 1) + (corner(ix + 1, iz + 1) - corner(ix, iz + 1)) * ux;
+  return top + (bottom - top) * uz;
+}
+
+/** Glades inside larger forests (noise blobs of ~40–80 m). */
+function isForestClearing(x, z) {
+  return valueNoise2(x * 0.012 + 5.3, z * 0.012 - 2.1) > 0.76;
+}
+
+function smoothstep(edge0, edge1, value) {
+  const t = Math.min(1, Math.max(0, (value - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+/** Distance from a point to the edges of a ring of {x, z} points. */
+function distanceToRing(x, z, points) {
+  let best = Infinity;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+    best = Math.min(best, distanceToSegmentSquared(x, z, points[j], points[i]));
+  }
+  return Math.sqrt(best);
 }
 
 function distanceToSegmentSquared(x, z, a, b) {
@@ -562,7 +857,11 @@ export function loadModelParts(url) {
         geometry.userData.sharedRef = sharedRef;
         child.material.userData.sharedRef = sharedRef;
         // Both threads load the same GLB, so the shader name is known on either side.
-        if (TREE_URL_SET.has(url)) child.material.userData.shader = "treeWind";
+        if (TREE_URL_SET.has(url)) {
+          child.material.userData.shader = "treeWind";
+          // Oaks change colour and drop leaves; pines stay green.
+          child.material.userData.shaderParams = { deciduous: url === TREE_MODEL_URLS.oak };
+        }
         parts.push({ geometry, material: child.material });
       });
       if (parts.length === 0) throw new Error(`Model 3D nie zawiera siatek: ${url}`);
@@ -609,6 +908,36 @@ export class GameWorld {
     this.physics = physics;
     this.gameConfig = gameConfig;
     this.bounds = null;
+    this.terrain = FLAT_TERRAIN;
+  }
+
+  /** Ground height (m) at (x, z): the terrain model, 0 when the world is flat. */
+  heightAt(x, z) {
+    return this.terrain.heightAt(x, z);
+  }
+
+  /** Height of the driving surface: bridge decks over the terrain. */
+  surfaceHeight(x, z) {
+    return this.terrain.surfaceHeight(x, z);
+  }
+
+  /** Uses `terrain` (see terrain.js) and lays bridge decks of roads, paths and railways over it. */
+  setTerrain(terrain) {
+    this.terrain = terrain;
+    const bridges = [];
+    for (const way of [...(this.mapWays ?? []), ...(this.mapRailways ?? [])]) {
+      if (!way.bridge || way.points.length < 2) continue;
+      bridges.push({
+        points: way.points.map((point) => this.geoToLocal(point.lon, point.lat)),
+        halfWidth: bridgeHalfWidth(way, this.mapRailways.includes(way)) + BRIDGE.cornice,
+      });
+    }
+    terrain.setBridges(bridges);
+  }
+
+  /** Fetches terrain.json / terrain.bin beside the world data (flat when they are absent). */
+  async loadTerrain(baseUrl) {
+    this.setTerrain(await loadTerrain(new URL(baseUrl, globalThis.location?.href)));
   }
 
   /**
@@ -650,20 +979,24 @@ export class GameWorld {
     const response = await fetch(url);
     if (!response.ok) throw new Error(`Nie udało się pobrać danych świata: ${response.status}`);
     this.initBase(await response.json());
+    await this.loadTerrain(url);
     // The PBR library is created lazily so unit tests (no DOM) never touch it.
     const { createTextureLibrary } = await import("./textures.js");
     // Impostor atlases are added to this same object later (tiles reference it by name).
     this.textures = Object.assign(this.textures ?? {}, createTextureLibrary(), {
       signs: this.createSignTexture(),
-      field: this.createFieldTexture(),
     });
     this.bindTextureAliases();
 
-    // UVs in metres, like the area meshes, so the lawn has the same scale everywhere.
-    const groundGeometry = new THREE.PlaneGeometry(this.areaSize, this.areaSize);
+    // UVs in metres, like the area meshes, so the lawn has the same scale everywhere. With a
+    // terrain model this is a coarse far-away terrain; loaded tiles lay their own finer ground.
+    const groundGeometry = this.terrain.flat
+      ? new THREE.PlaneGeometry(this.areaSize, this.areaSize).rotateX(-Math.PI / 2)
+      : this.createTerrainGeometry(-this.areaSize / 2, -this.areaSize / 2, this.areaSize, Math.round(this.areaSize / 64));
     const groundUv = groundGeometry.attributes.uv;
+    const groundPositions = groundGeometry.attributes.position;
     for (let index = 0; index < groundUv.count; index++) {
-      groundUv.setXY(index, groundUv.getX(index) * this.areaSize, groundUv.getY(index) * this.areaSize);
+      groundUv.setXY(index, groundPositions.getX(index), groundPositions.getZ(index));
     }
     const groundMaterial = new THREE.MeshStandardMaterial({
       color: LAWN_TINTS.ground,
@@ -673,16 +1006,180 @@ export class GameWorld {
     groundMaterial.userData.shader = "ground";
     applyMaterialShader(groundMaterial);
     const ground = new THREE.Mesh(groundGeometry, groundMaterial);
-    ground.rotation.x = -Math.PI / 2;
     ground.receiveShadow = true;
-    ground.renderOrder = GROUND_ORDER.ground;
+    ground.renderOrder = GROUND_ORDER.ground - 1;
+    // Tested against the depth of the terrain like the tiles' ground layers; writes none.
+    groundMaterial.depthWrite = false;
     this.scene.add(ground);
-    this.physics?.addGround?.(this.areaSize);
+    if (!this.terrain.flat) this.scene.add(this.terrainDepthMesh(groundGeometry, 3, GROUND_ORDER.ground - 4));
+    // With relief the tiles bring heightfields; the plane only catches a car off the map.
+    this.physics?.addGround?.(this.areaSize, this.terrain.flat ? 0 : this.lowestHeight() - 30);
+  }
+
+  /**
+   * Depth-only copy of a terrain grid, `drop` metres lower, drawn before the ground layers.
+   * Ground layers write no depth (they are painted in order, without z-fighting), but test
+   * against this, so a hill hides the ground behind it; the drop keeps everything laid on
+   * the ground or slightly below it (ditches) in front of it.
+   */
+  terrainDepthMesh(geometry, drop, order) {
+    const depthGeometry = new THREE.BufferGeometry();
+    depthGeometry.setAttribute("position", geometry.attributes.position.clone());
+    depthGeometry.setIndex(geometry.index.clone());
+    depthGeometry.translate(0, -drop, 0);
+    const mesh = new THREE.Mesh(depthGeometry, new THREE.MeshBasicMaterial({ colorWrite: false }));
+    mesh.renderOrder = order;
+    mesh.userData.drape = "none";
+    mesh.name = "terrainDepth";
+    return mesh;
+  }
+
+  lowestHeight() {
+    const meta = this.terrain.meta;
+    if (!meta) return 0;
+    let low = Infinity;
+    for (let z = 0; z < meta.height; z += 8) {
+      for (let x = 0; x < meta.width; x += 8) low = Math.min(low, this.heightAt(meta.x0 + x * meta.cellSize, meta.z0 + z * meta.cellSize));
+    }
+    return low;
+  }
+
+  /** Square grid of the terrain, `cells` × `cells`, from (minX, minZ), facing up. */
+  createTerrainGeometry(minX, minZ, size, cells) {
+    const positions = new Float32Array((cells + 1) * (cells + 1) * 3);
+    const uvs = new Float32Array((cells + 1) * (cells + 1) * 2);
+    for (let row = 0; row <= cells; row++) {
+      for (let column = 0; column <= cells; column++) {
+        const x = minX + (size * column) / cells;
+        const z = minZ + (size * row) / cells;
+        const index = row * (cells + 1) + column;
+        positions.set([x, this.heightAt(x, z), z], index * 3);
+        uvs.set([x, z], index * 2);
+      }
+    }
+    const indices = [];
+    for (let row = 0; row < cells; row++) {
+      for (let column = 0; column < cells; column++) {
+        const a = row * (cells + 1) + column;
+        const b = a + 1;
+        const c = a + cells + 1;
+        const d = c + 1;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    return geometry;
+  }
+
+  /**
+   * The tile's own ground: an 8 m terrain grid under all land use, and the same heights as a
+   * physics heightfield the car drives on.
+   */
+  addTileGround(rect) {
+    if (this.terrain.flat) return;
+    const size = rect.maxX - rect.minX;
+    const cells = Math.round(size / 8);
+    const geometry = this.createTerrainGeometry(rect.minX, rect.minZ, size, cells);
+    const material = new THREE.MeshStandardMaterial({ color: LAWN_TINTS.ground, ...this.textureSet("lawn"), roughness: 1 });
+    material.userData.shader = "ground";
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.receiveShadow = true;
+    makeGroundLayer(mesh, GROUND_ORDER.ground);
+    mesh.userData.drape = "none";
+    this.scene.add(mesh, this.terrainDepthMesh(geometry, TERRAIN_DEPTH_DROP, GROUND_ORDER.ground - 3));
+    // Rapier heightfield: (nrows + 1) × (ncols + 1) heights, column-major, rows along z,
+    // centred on the collider; the same grid as the mesh above.
+    const heights = new Float32Array((cells + 1) * (cells + 1));
+    for (let column = 0; column <= cells; column++) {
+      for (let row = 0; row <= cells; row++) {
+        heights[column * (cells + 1) + row] = this.heightAt(rect.minX + (size * column) / cells, rect.minZ + (size * row) / cells);
+      }
+    }
+    this.physics?.addHeightfield?.({
+      nrows: cells,
+      ncols: cells,
+      heights,
+      scale: { x: size, y: 1, z: size },
+      translation: { x: rect.minX + size / 2, y: 0, z: rect.minZ + size / 2 },
+    });
+  }
+
+  /**
+   * Lays everything built for the tile onto the terrain. Geometry in world coordinates is
+   * moved vertex by vertex (ground layers and low, long things such as kerbs, rails and fences
+   * are first split so they follow the ground between their ends; ground layers also take the
+   * terrain's slope as their normal), instances by their position, other objects as a whole.
+   * Modes (`userData.drape`): "terrain" follows the bare ground (land use, water, vegetation,
+   * plots: the default for ground layers up to water), "road" the ground or the deck of the
+   * bridge the road itself is on, "surface" any bridge deck (the default for the rest) and
+   * "none" stays (built at its own heights: tile ground, buildings, bridges).
+   */
+  drapeTile() {
+    if (this.terrain.flat) return;
+    const terrain = this.terrain;
+    const tileKey = `${this.tileRect?.minX}:${this.tileRect?.minZ}`;
+    const roadHeight = (x, z) => this.roadNetwork?.sample(x, z)?.way?.bridge ? terrain.surfaceHeight(x, z) : terrain.heightAt(x, z);
+    const done = new Set();
+    const matrix = new THREE.Matrix4();
+    const position = new THREE.Vector3();
+    for (const object of [...this.scene.children]) {
+      const mode = object.userData.drape ??
+        (object.userData.groundLayer && object.renderOrder <= GROUND_ORDER.water ? "terrain" : "surface");
+      if (mode === "none") continue;
+      const heightOf = mode === "terrain" ? terrain.heightAt : mode === "road" ? roadHeight : terrain.surfaceHeight;
+      object.updateMatrixWorld(true);
+      const identity = object.matrixWorld.equals(IDENTITY_MATRIX);
+      if (object.isInstancedMesh && identity) {
+        const count = Math.min(object.instanceMatrix.count, Math.max(object.count, object.userData.treeBatch?.capacity ?? 0));
+        for (let index = 0; index < count; index++) {
+          object.getMatrixAt(index, matrix);
+          position.setFromMatrixPosition(matrix);
+          matrix.elements[13] += heightOf(position.x, position.z);
+          object.setMatrixAt(index, matrix);
+        }
+        object.instanceMatrix.needsUpdate = true;
+        object.computeBoundingSphere();
+        continue;
+      }
+      if ((object.isMesh || object.isLine || object.isLineSegments) && identity && !object.geometry.userData.sharedRef) {
+        let geometry = object.geometry;
+        if (done.has(geometry)) continue;
+        if (geometry.userData.drapedIn) geometry = geometry.clone();
+        if (!geometry.boundingBox) geometry.computeBoundingBox();
+        const low = geometry.boundingBox.max.y - geometry.boundingBox.min.y < 3;
+        if (object.isMesh && (object.userData.groundLayer || low)) geometry = tessellateGeometry(geometry, object.userData.groundLayer ? 6 : 4);
+        const positions = geometry.attributes.position;
+        for (let index = 0; index < positions.count; index++) {
+          positions.setY(index, positions.getY(index) + heightOf(positions.getX(index), positions.getZ(index)));
+        }
+        const normals = geometry.attributes.normal;
+        if (object.userData.groundLayer && normals) {
+          for (let index = 0; index < positions.count; index++) {
+            const x = positions.getX(index);
+            const z = positions.getZ(index);
+            const n = new THREE.Vector3(heightOf(x - 1, z) - heightOf(x + 1, z), 2, heightOf(x, z - 1) - heightOf(x, z + 1)).normalize();
+            if (normals.getY(index) < 0) n.negate();
+            normals.setXYZ(index, n.x, n.y, n.z);
+          }
+        }
+        geometry.userData.drapedIn = tileKey;
+        geometry.computeBoundingBox();
+        geometry.computeBoundingSphere();
+        object.geometry = geometry;
+        done.add(geometry);
+        continue;
+      }
+      object.position.y += heightOf(object.position.x, object.position.z);
+    }
   }
 
   /** Inside the worker textures are only names; the main thread swaps in the real ones. */
   useTextureTokens() {
-    const names = [...TEXTURE_NAMES, "signs", "field", "impostor-oak", "impostor-pine"];
+    const names = [...TEXTURE_NAMES, "signs", "impostor-oak", "impostor-pine"];
     this.textures = Object.fromEntries(names.map((name) => [name, { isTextureToken: true, name }]));
     this.bindTextureAliases();
   }
@@ -691,7 +1188,6 @@ export class GameWorld {
     this.roadTexture = this.textures.road;
     this.facadeTexture = this.textures.facade;
     this.roofTexture = this.textures.roof;
-    this.fieldTexture = this.textures.field;
     this.signTexture = this.textures.signs;
   }
 
@@ -805,6 +1301,9 @@ export class GameWorld {
         holes,
         // Pitch markings are drawn once, by the tile that owns the pitch centre.
         sport: ownsCenter ? area.sport : null,
+        // The whole polygon (local), for things that follow its real edge: field margins,
+        // pond banks, crop direction.
+        outline: ring,
       });
     }
     return pieces;
@@ -823,11 +1322,16 @@ export class GameWorld {
     try {
       const ways = this.linesInRect(this.mapWays, rect);
       const pois = tile.pois ?? [];
+      this.addTileGround(rect);
       this.addAreas(this.areasInRect(rect));
       this.addPaths(ways);
-      this.addJunctions();
-      this.asDetail(() => this.addRoadCurbs(ways));
-      this.asDetail(() => this.addRoadMarkings(ways, pois));
+      const roadSurface = this.roadNetwork.extract(rect, ROAD_GRID_STEP);
+      // Roads rise onto a bridge deck only on the bridge itself, not where they pass under one.
+      this.withDrape("road", () => this.addRoadSurface(roadSurface));
+      this.asDetail(() => this.withDrape("road", () => this.addRoadKerbs(roadSurface)));
+      this.asDetail(() => this.addRoadsideDitches(roadSurface));
+      this.asDetail(() => this.addGuidePosts(rect));
+      this.asDetail(() => this.withDrape("road", () => this.addRoadMarkings(ways, pois)));
       this.addLineFeatures(
         this.linesInRect(this.mapWaterways, rect),
         this.linesInRect(this.mapRailways, rect),
@@ -835,18 +1339,44 @@ export class GameWorld {
         this.powerLinesInRect(rect),
         ways
       );
+      this.withDrape("none", () => this.addBridges(ways, this.linesInRect(this.mapRailways, rect)));
+      this.asDetail(() => this.addGuardRails(rect));
+      this.tilePlotHouses = [];
+      this.pendingGardenTrees = [];
+      // Plots, buildings and vegetation stand on the ground even beside a bridge.
+      this.asDetail(() => this.withDrape("terrain", () => this.addPlotFences(rect)));
+      this.asDetail(() => this.withDrape("terrain", () => this.addGardens()));
       this.pendingShopSigns = [];
-      this.addBuildings(tile.buildings ?? []);
-      this.asDetail(() => this.addShopSigns(this.pendingShopSigns));
-      this.addChurchTowers(tile.buildings ?? []);
-      this.addCastleTowers(tile.buildings ?? []);
-      this.asDetail(() => this.addGrass(this.mapAreas));
-      await this.addTrees(tile.trees ?? [], this.mapAreas);
+      // Buildings are built at their own (levelled) height.
+      this.withDrape("none", () => this.addBuildings(tile.buildings ?? []));
+      this.asDetail(() => this.withDrape("none", () => this.addShopSigns(this.pendingShopSigns)));
+      this.withDrape("none", () => this.addChurchTowers(tile.buildings ?? []));
+      this.withDrape("none", () => this.addCastleTowers(tile.buildings ?? []));
+      this.asDetail(() => this.withDrape("terrain", () => this.addGrass(this.mapAreas)));
+      await this.withDrape("terrain", () => this.addTrees(tile.trees ?? [], this.mapAreas));
       await this.asDetail(() => this.addPointsOfInterest(pois));
+      this.drapeTile();
     } finally {
       this.tileRect = null;
       this.pendingShopSigns = null;
+      this.tilePlotHouses = null;
+      this.pendingGardenTrees = null;
     }
+  }
+
+  /** Sets how drapeTile lays the objects that `build` adds onto the terrain (unless already set). */
+  withDrape(mode, build) {
+    const before = this.scene.children.length;
+    const mark = () => {
+      for (const child of this.scene.children.slice(before)) child.userData.drape ??= mode;
+    };
+    const result = build();
+    if (result?.then) return result.then((value) => {
+      mark();
+      return value;
+    });
+    mark();
+    return result;
   }
 
   isInTile(x, z) {
@@ -863,44 +1393,6 @@ export class GameWorld {
 
   getTexture(name) {
     return this.textures?.[name] ?? null;
-  }
-
-  createFieldTexture() {
-    const canvas = document.createElement("canvas");
-    canvas.width = 128;
-    canvas.height = 128;
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("Nie udało się utworzyć tekstury pola");
-    context.fillStyle = "#f3efdc";
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    // Furrows: alternating darker rows with a little per-row noise.
-    for (let row = 0; row < canvas.height; row += 8) {
-      context.fillStyle = `rgba(120,104,70,${0.16 + deterministicUnit(row + 5) * 0.08})`;
-      context.fillRect(0, row, canvas.width, 3);
-    }
-    for (let index = 0; index < 900; index++) {
-      const seed = index + 1;
-      context.fillStyle = deterministicUnit(seed * 11) > 0.5 ? "rgba(140,150,90,.18)" : "rgba(110,95,60,.14)";
-      context.fillRect(
-        deterministicUnit(seed * 7) * canvas.width,
-        deterministicUnit(seed * 13) * canvas.height,
-        1 + deterministicUnit(seed * 17) * 2,
-        1
-      );
-    }
-    const texture = this.createRepeatingTexture(canvas);
-    texture.repeat.set(1 / 9, 1 / 9);
-    return texture;
-  }
-
-  createRepeatingTexture(canvas) {
-    const texture = new THREE.CanvasTexture(canvas);
-    texture.colorSpace = THREE.SRGBColorSpace;
-    texture.wrapS = THREE.RepeatWrapping;
-    texture.wrapT = THREE.RepeatWrapping;
-    texture.repeat.set(0.45, 0.45);
-    texture.anisotropy = 4;
-    return texture;
   }
 
   geoToLocal(lon, lat) {
@@ -1046,22 +1538,51 @@ export class GameWorld {
     return Math.atan2(-towardWayZ, towardWayX);
   }
 
-  /**
-   * Whether dense grass may grow at (x, z): the topmost land use there is green (or there is
-   * none, the ground plane being a lawn) and no road, sidewalk or path passes by.
-   */
-  isGrassAt(x, z, candidateAreas = null) {
-    const cell = `${Math.floor(x / this.driveableRoadGridSize)}:${Math.floor(z / this.driveableRoadGridSize)}`;
-    const clearOf = (segments, margin) => {
-      for (const segment of segments ?? []) {
-        const limit = segment.width / 2 + margin;
-        if (distanceToSegmentSquared(x, z, { x: segment.a.x, z: segment.a.y }, { x: segment.b.x, z: segment.b.y }) < limit * limit) {
-          return false;
+  /** Whether (x, z) lies inside or within `margin` m of a building of the tile being built. */
+  pointNearBuilding(x, z, margin) {
+    const cellSize = 32;
+    if (this.buildingProximity?.source !== this.mapBuildings) {
+      const grid = new Map();
+      for (const building of this.mapBuildings ?? []) {
+        if (building.points.length < 3) continue;
+        const points = building.points.map((point) => this.geoToLocal(point.lon, point.lat));
+        const entry = { points };
+        const xs = points.map((point) => point.x);
+        const zs = points.map((point) => point.z);
+        for (let cx = Math.floor((Math.min(...xs) - 4) / cellSize); cx <= Math.floor((Math.max(...xs) + 4) / cellSize); cx++) {
+          for (let cz = Math.floor((Math.min(...zs) - 4) / cellSize); cz <= Math.floor((Math.max(...zs) + 4) / cellSize); cz++) {
+            const key = `${cx}:${cz}`;
+            if (!grid.has(key)) grid.set(key, []);
+            grid.get(key).push(entry);
+          }
         }
       }
-      return true;
-    };
-    if (!clearOf(this.driveableRoadGrid?.get(cell), 2.4) || !clearOf(this.walkableWayGrid?.get(cell), 0.5)) return false;
+      this.buildingProximity = { source: this.mapBuildings, grid };
+    }
+    for (const { points } of this.buildingProximity.grid.get(`${Math.floor(x / cellSize)}:${Math.floor(z / cellSize)}`) ?? []) {
+      if (pointInPolygon(x, z, points) || distanceToRing(x, z, points) < margin) return true;
+    }
+    return false;
+  }
+
+  /** Whether dense grass may grow at (x, z); see `grassAt`. */
+  isGrassAt(x, z, candidateAreas = null) {
+    return this.grassAt(x, z, candidateAreas) >= 0;
+  }
+
+  /**
+   * Grass at (x, z): -1 where none grows (roads, paths, non-green land use), otherwise how wild
+   * it is, 0 (mown lawn) to 1 (tall meadow with flowers). Wild grass grows in large meadows,
+   * on field margins, on open ground outside towns and on rural verges up to the road edge.
+   */
+  grassAt(x, z, candidateAreas = null) {
+    const cell = `${Math.floor(x / this.driveableRoadGridSize)}:${Math.floor(z / this.driveableRoadGridSize)}`;
+    for (const segment of this.walkableWayGrid?.get(cell) ?? []) {
+      const limit = segment.width / 2 + 0.5;
+      if (distanceToSegmentSquared(x, z, { x: segment.a.x, z: segment.a.y }, { x: segment.b.x, z: segment.b.y }) < limit * limit) {
+        return -1;
+      }
+    }
     let top = null;
     const areas = candidateAreas ?? this.featuresNear(this.mapAreas ?? [], { minX: x, maxX: x, minZ: z, maxZ: z });
     for (const area of areas) {
@@ -1070,54 +1591,76 @@ export class GameWorld {
       const feature = this.localFeature(area);
       if (x < feature.minX || x > feature.maxX || z < feature.minZ || z > feature.maxZ) continue;
       if (!pointInPolygon(x, z, feature.points)) continue;
-      top = { kind: area.kind, rank };
+      top = { kind: area.kind, rank, feature };
     }
-    return !top || GRASSY_AREA_KINDS.has(top.kind);
+    const rural = !top || RURAL_AREA_KINDS.has(top.kind);
+    const road = this.roadDistance(x, z);
+    // Kerbed town streets keep a mown strip; country roads have grass up to the asphalt.
+    if (road < (rural ? 0.35 : 1.2)) return -1;
+    // Beside a roadside ditch (same conditions as addRoadsideDitches, roughly): no tufts in it
+    // (they would hover), and the shoulder and the far bank are mown, so the ditch shows.
+    let ditchSide = false;
+    if (road < DITCH.outer + 1.2 && top && DITCH_AREA_KINDS.has(top.kind)) {
+      const way = this.roadNetwork?.sample(x, z)?.way;
+      ditchSide = Boolean(way && COUNTRY_ROAD_TYPES.has(way.type) && !this.hasKerb(way, { x, z }));
+      if (ditchSide && road > DITCH.inner && road < DITCH.outer) return -1;
+    }
+    const noise = valueNoise2(x * 0.018, z * 0.018) * 0.65 + valueNoise2(x * 0.07 + 31, z * 0.07) * 0.35;
+    let wild;
+    if (!top) {
+      wild = 0.25 + noise * 0.55;
+    } else if (top.kind === "farmland") {
+      // Only the field margin (miedza) is grass; the crop itself is drawn by the field shader.
+      if (distanceToRing(x, z, top.feature.points) > FIELD_MARGIN_WIDTH) return -1;
+      wild = 0.85;
+    } else if (top.kind === "forest") {
+      // Glades are grassy; the forest floor itself is not.
+      if (!isForestClearing(x, z)) return -1;
+      wild = 0.9;
+    } else if (!GRASSY_AREA_KINDS.has(top.kind)) {
+      return -1;
+    } else if (top.kind === "grass") {
+      // Small lawns in town are mown; large meadows are wild in patches.
+      const size = (top.feature.maxX - top.feature.minX) * (top.feature.maxZ - top.feature.minZ);
+      wild = size < 4000 ? 0 : smoothstep(0.3, 0.6, noise);
+    } else {
+      wild = WILD_GRASS_BY_KIND[top.kind] ?? 0;
+    }
+    if (ditchSide) return 0.15;
+    if (rural && road < 3) wild = Math.max(wild, 0.75);
+    return wild;
   }
 
-  pointOverlapsDriveableRoad(point, extraWidth, {
-    direction = null,
-    ignoreWayId = null,
-    ignoreWayIds = null,
-    curbMode = false,
-    clearance = 0,
-  } = {}) {
-    // Hot path (called for every 0.5 m of every curb and sidewalk): no allocations.
-    const cellX = Math.floor(point.x / this.driveableRoadGridSize);
-    const cellZ = Math.floor(point.y / this.driveableRoadGridSize);
-    // Segments are registered in every cell they come within (width/2 + 2 m) of, so the own cell suffices
-    // for the overlap radii used here (road half width + a few metres at most).
-    for (const segment of this.driveableRoadGrid.get(`${cellX}:${cellZ}`) ?? []) {
-      if (ignoreWayId !== null && segment.wayId === ignoreWayId) continue;
-      if (ignoreWayIds?.includes(segment.wayId)) continue;
-      const roadDirection = segment.direction;
-      const parallel = direction && Math.abs(direction.x * roadDirection.x + direction.y * roadDirection.y) > 0.85;
-      const roadHalfWidth = segment.width / 2;
-      const overlapDistance = curbMode && parallel
-        ? Math.max(0, roadHalfWidth - extraWidth - clearance)
-        : roadHalfWidth + extraWidth + clearance;
-      if (overlapDistance <= 0) continue;
-      const ax = segment.a.x;
-      const az = segment.a.y;
-      const dx = segment.b.x - ax;
-      const dz = segment.b.y - az;
-      const lengthSquared = dx * dx + dz * dz;
-      let t = lengthSquared === 0 ? 0 : ((point.x - ax) * dx + (point.y - az) * dz) / lengthSquared;
-      // A carriageway ends square at its last node: kerbs only hide beside the segment, so the
-      // end of a side road cannot reach across the road it joins (roundabouts, T-junctions).
-      if (curbMode && (t < -0.02 || t > 1.02)) continue;
-      t = t < 0 ? 0 : t > 1 ? 1 : t;
-      const ox = point.x - (ax + t * dx);
-      const oz = point.y - (az + t * dz);
-      if (ox * ox + oz * oz < overlapDistance * overlapDistance) return true;
+  /** Signed distance (m) to the nearest carriageway edge; large when there is no road nearby. */
+  roadDistance(x, z) {
+    if (this.roadNetwork) return this.roadNetwork.distance(x, z);
+    let best = Infinity;
+    const cell = `${Math.floor(x / this.driveableRoadGridSize)}:${Math.floor(z / this.driveableRoadGridSize)}`;
+    for (const segment of this.driveableRoadGrid?.get(cell) ?? []) {
+      const distance = Math.sqrt(distanceToSegmentSquared(x, z, { x: segment.a.x, z: segment.a.y }, { x: segment.b.x, z: segment.b.y }));
+      best = Math.min(best, distance - segment.width / 2);
+    }
+    return best;
+  }
+
+  /** True when the point lies on a carriageway or within `extraWidth` of its kerb line. */
+  pointOverlapsDriveableRoad(point, extraWidth) {
+    if (this.roadNetwork) return this.roadNetwork.distance(point.x, point.y) < extraWidth;
+    for (const segment of this.driveableRoadGrid?.get(
+      `${Math.floor(point.x / this.driveableRoadGridSize)}:${Math.floor(point.y / this.driveableRoadGridSize)}`
+    ) ?? []) {
+      const radius = segment.width / 2 + extraWidth;
+      const a = { x: segment.a.x, z: segment.a.y };
+      const b = { x: segment.b.x, z: segment.b.y };
+      if (distanceToSegmentSquared(point.x, point.y, a, b) < radius * radius) return true;
     }
     return false;
   }
 
-  clipPolylineToDriveableRoads(points, extraWidth, options = {}) {
+  /** Pieces of a polyline that stay clear of every carriageway (by `extraWidth` + clearance). */
+  clipPolylineToDriveableRoads(points, extraWidth, { clearance = 0, excludeAreaKinds = null } = {}) {
     const visiblePaths = [];
     let visiblePath = [];
-    const { excludeAreaKinds, skipJunctions = false, ...roadOptions } = options;
     const flush = () => {
       if (visiblePath.length > 1) visiblePaths.push(visiblePath);
       visiblePath = [];
@@ -1126,16 +1669,13 @@ export class GameWorld {
     for (let index = 1; index < points.length; index++) {
       const a = points[index - 1];
       const b = points[index];
-      const direction = b.clone().sub(a);
-      const length = direction.length();
+      const length = a.distanceTo(b);
       if (length < 0.01) continue;
-      direction.normalize();
       const steps = Math.max(1, Math.ceil(length / 0.5));
       for (let step = 0; step <= steps; step++) {
         const point = a.clone().lerp(b, step / steps);
         if ((excludeAreaKinds && this.isInsideContextArea(point, excludeAreaKinds)) ||
-          this.pointOverlapsDriveableRoad(point, extraWidth, { ...roadOptions, direction }) ||
-          (!skipJunctions && this.roadNetwork?.junctionAt(point.x, point.y, roadOptions.curbMode ? -0.6 : extraWidth))) {
+          this.pointOverlapsDriveableRoad(point, extraWidth + clearance)) {
           flush();
           continue;
         }
@@ -1203,39 +1743,9 @@ export class GameWorld {
     this.roadNetwork = buildRoadNetwork(
       ways,
       (lon, lat) => this.geoToLocal(lon, lat),
-      (type) => !NON_DRIVEABLE_WAY_TYPES.has(type)
+      (type) => !NON_DRIVEABLE_WAY_TYPES.has(type),
+      { rank: (way) => this.roadStyle(way.type).rank }
     );
-  }
-
-  /**
-   * How a driveable piece joins its neighbours: per-point carriageway widths (eased towards the
-   * width of the road it continues into) and the points just beyond each end, so the strip's
-   * end is mitred like an inner corner instead of being cut square.
-   */
-  roadJoin(way, points) {
-    const network = this.roadNetwork;
-    const own = way.width ?? 4;
-    if (!network || NON_DRIVEABLE_WAY_TYPES.has(way.type) || points.length < 2) {
-      return { widths: new Array(points.length).fill(own), before: null, after: null, continuedBy: [] };
-    }
-    const continuedBy = [];
-    const beyond = (endIndex, innerIndex) => {
-      const end = points[endIndex];
-      const inner = points[innerIndex];
-      const dx = inner.x - end.x;
-      const dz = inner.y - end.y;
-      const length = Math.hypot(dx, dz);
-      if (length < 1e-3) return null;
-      const arm = network.continuation(way.points[endIndex], { x: dx / length, z: dz / length });
-      if (arm && arm.way.id !== way.id) continuedBy.push(arm.way.id);
-      return arm ? new THREE.Vector2(arm.next.x, arm.next.z) : null;
-    };
-    return {
-      widths: network.widthProfile(way, points.length, way.pieceStart ?? 0),
-      before: beyond(0, 1),
-      after: beyond(points.length - 1, points.length - 2),
-      continuedBy,
-    };
   }
 
   addPaths(ways) {
@@ -1301,6 +1811,8 @@ export class GameWorld {
     });
 
     for (const way of ways) {
+      // Carriageways are one continuous surface built from the road network (addRoadSurface).
+      if (!NON_DRIVEABLE_WAY_TYPES.has(way.type)) continue;
       const points = way.points.filter((point) =>
         Number.isFinite(point.lon) && Number.isFinite(point.lat)
       ).map((point) => {
@@ -1357,7 +1869,7 @@ export class GameWorld {
         }
         flushRun();
       } else {
-        pathRuns.push({ points, raised: false, inContextArea: false, join: this.roadJoin(way, points) });
+        pathRuns.push({ points, raised: false, inContextArea: false });
       }
 
       for (const pathRun of pathRuns) {
@@ -1379,8 +1891,7 @@ export class GameWorld {
             width,
             pathRun.raised ? 0.25 : pathRun.inContextArea ? 0.16 : style.y,
             pathRun.raised ? 0.08 : 0,
-            0.6,
-            pathRun.join ?? {}
+            0.6
           );
           if (geometry) geometries.get(geometryKey).parts.push(geometry);
         }
@@ -1408,135 +1919,156 @@ export class GameWorld {
     }
   }
 
-  /**
-   * Junction surfaces: each crossing is filled with one polygon in the colour of its most
-   * important road, with rounded corners, so the strips of the meeting roads no longer show
-   * their square ends, overlaps and colour seams.
-   */
-  addJunctions() {
-    const groups = new Map();
-    for (const junction of this.roadNetwork?.junctions ?? []) {
-      if (!this.isInTile(junction.x, junction.z)) continue;
-      const style = this.roadStyle(junction.top.type);
-      const color = ROAD_SURFACES[String(junction.top.surface ?? "").toLowerCase()] ?? style.color;
-      const contour = junction.outline.map((point) => new THREE.Vector2(point.x, point.z));
-      const triangles = THREE.ShapeUtils.triangulateShape(contour, []);
-      if (!triangles.length) continue;
-      const positions = [];
-      const uvs = [];
-      for (const point of contour) {
-        positions.push(point.x, style.y, point.y);
-        uvs.push(point.x / 5, point.y / 5);
-      }
-      const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-      geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
-      geometry.setIndex(triangles.flat());
-      geometry.computeVertexNormals();
-      const key = `${color}@${chunkKeyFor(junction.x, junction.z)}`;
-      if (!groups.has(key)) groups.set(key, { color, parts: [] });
-      groups.get(key).parts.push(geometry);
-    }
-    for (const { color, parts } of groups.values()) {
-      const geometry = mergeGeometries(parts, false);
-      for (const part of parts) part.dispose();
-      if (!geometry) continue;
-      const material = new THREE.MeshStandardMaterial({
-        color,
-        ...this.textureSet("road"),
-        roughness: 1,
-        side: THREE.DoubleSide,
-      });
-      material.normalScale.set(0.8, 0.8);
-      material.userData.shader = "wet";
-      const mesh = new THREE.Mesh(geometry, material);
-      mesh.receiveShadow = true;
-      // Above every road strip, below markings.
-      makeGroundLayer(mesh, GROUND_ORDER.road + ROAD_STYLES.major.rank + 0.5);
-      this.scene.add(mesh);
-    }
+  /** Colour of a carriageway's surface: its surface tag, otherwise its road class. */
+  roadSurfaceColor(way) {
+    return ROAD_SURFACES[String(way?.surface ?? "").toLowerCase()] ?? this.roadStyle(way?.type).color;
   }
 
-  addRoadCurbs(ways) {
-    const geometries = new Map();
-    const curbWidth = 0.14;
-    const curbHeight = 0.09;
-    for (const way of ways) {
-      if (NON_DRIVEABLE_WAY_TYPES.has(way.type) || way.points.length < 2) continue;
-      if (["motorway", "motorway_link"].includes(way.type) || (way.width ?? 4) > 18) continue;
-      const points = way.points.map((point) => {
-        const local = this.geoToLocal(point.lon, point.lat);
-        return new THREE.Vector2(local.x, local.z);
+  /**
+   * The carriageway of the whole tile as one mesh: the union of all roads with rounded kerb
+   * returns at every junction, extracted from the road network's distance field. Where roads
+   * overlap the higher-class road's surface runs through; colours blend over half a metre.
+   */
+  addRoadSurface(surface) {
+    const { vertices, triangles } = surface;
+    if (!triangles.length) return;
+    const positions = new Float32Array(vertices.length * 3);
+    const normals = new Float32Array(vertices.length * 3);
+    const uvs = new Float32Array(vertices.length * 2);
+    const colors = new Float32Array(vertices.length * 3);
+    const color = new THREE.Color();
+    const colorCache = new Map();
+    vertices.forEach((vertex, index) => {
+      positions.set([vertex.x, ROAD_SURFACE_Y, vertex.z], index * 3);
+      normals[index * 3 + 1] = 1;
+      uvs.set([vertex.x / 5, vertex.z / 5], index * 2);
+      let rgb = colorCache.get(vertex.way);
+      if (!rgb) {
+        color.setHex(this.roadSurfaceColor(vertex.way));
+        rgb = [color.r, color.g, color.b];
+        colorCache.set(vertex.way, rgb);
+      }
+      colors.set(rgb, index * 3);
+    });
+    // Triangles come counter-clockwise in (x, z), i.e. facing down: flip them to face up.
+    const indices = new Uint32Array(triangles.length);
+    for (let index = 0; index < triangles.length; index += 3) {
+      indices[index] = triangles[index];
+      indices[index + 1] = triangles[index + 2];
+      indices[index + 2] = triangles[index + 1];
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+    geometry.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+    geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    geometry.setIndex(new THREE.BufferAttribute(indices, 1));
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      ...this.textureSet("road"),
+      roughness: 1,
+    });
+    material.normalScale.set(0.8, 0.8);
+    material.userData.shader = "wet";
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.receiveShadow = true;
+    // Above land use and below walkways and markings.
+    makeGroundLayer(mesh, GROUND_ORDER.road + ROAD_STYLES.major.rank + 0.5);
+    this.scene.add(mesh);
+  }
+
+  /** Whether the kerb line at an edge point of `way`'s carriageway gets a raised kerb. */
+  hasKerb(way, outside) {
+    if (!way || NO_KERB_WAY_TYPES.has(way.type) || (way.width ?? 4) > 18) return false;
+    if (UNPAVED_SURFACES.has(String(way.surface ?? "").toLowerCase())) return false;
+    return !this.isInsideContextArea(outside, OPEN_LANDSCAPE_AREA_KINDS);
+  }
+
+  /**
+   * Kerbs along the edge of the carriageway surface. The kerb line is the very contour the
+   * surface was cut from, so kerbs follow junction returns, islands and width changes exactly;
+   * pieces of neighbouring tiles meet end to end on the tile border.
+   */
+  addRoadKerbs(surface) {
+    const network = this.roadNetwork;
+    const width = 0.16;
+    const top = ROAD_SURFACE_Y + 0.12;
+    const bevel = 0.03;
+    const positions = [];
+    // Outward normal from the distance field: the same on both sides of a tile border.
+    const fieldNormal = (point) => {
+      const e = 0.05;
+      return normalize2(
+        network.distance(point.x + e, point.z) - network.distance(point.x - e, point.z),
+        network.distance(point.x, point.z + e) - network.distance(point.x, point.z - e)
+      );
+    };
+    const quad = (a, b, c, d) => positions.push(...a, ...b, ...c, ...a, ...c, ...d);
+
+    for (const edge of surface.edges) {
+      let points = simplifyPolyline(edge.points, 0.02);
+      if (edge.closed && points.length > 3) points = points.slice(0, -1);
+      if (points.length < 2) continue;
+      const count = points.length;
+      // Road on the left of the edge direction, so outward is the right-hand normal.
+      const normals = points.map((point, index) => {
+        if (!edge.closed && (index === 0 || index === count - 1)) return fieldNormal(point);
+        const previous = points[(index - 1 + count) % count];
+        const next = points[(index + 1) % count];
+        const a = normalize2(point.x - previous.x, point.z - previous.z);
+        const b = normalize2(next.x - point.x, next.z - point.z);
+        const miter = normalize2(a.z + b.z, -a.x - b.x);
+        const scale = Math.min(1 / Math.max(miter.x * b.z - miter.z * b.x, 0.5), 2);
+        return { x: miter.x * scale, z: miter.z * scale };
       });
-      const style = this.roadStyle(way.type);
-      const join = this.roadJoin(way, points);
-      for (const side of [-1, 1]) {
-        const edge = offsetPolyline(
-          points,
-          join.widths.map((width) => side * (width / 2 + curbWidth / 2)),
-          join.before,
-          join.after
-        );
-        const visiblePaths = this.clipPolylineToDriveableRoads(edge, curbWidth / 2, {
-          ignoreWayId: way.id,
-          // The road this one continues into is the same carriageway (e.g. roundabout pieces).
-          ignoreWayIds: join.continuedBy,
-          curbMode: true,
-          clearance: 0.25,
-          excludeAreaKinds: OPEN_LANDSCAPE_AREA_KINDS,
-        });
-        for (const visiblePath of visiblePaths) {
-          const geometry = this.makeRoadStrip(visiblePath, curbWidth, style.y + curbHeight, curbHeight);
-          if (!geometry) continue;
-          const center = pointsCenter(visiblePath);
-          const key = chunkKeyFor(center.x, center.z);
-          if (!geometries.has(key)) geometries.set(key, []);
-          geometries.get(key).push(geometry);
-        }
-      }
-    }
-
-    // Rounded kerbs around junction corners (the straight road kerbs stop where they begin).
-    for (const junction of this.roadNetwork?.junctions ?? []) {
-      if (!this.isInTile(junction.x, junction.z)) continue;
-      const style = this.roadStyle(junction.top.type);
-      for (const curb of junction.curbs) {
-        if (curb.ways.some((way) => ["motorway", "motorway_link"].includes(way.type) || (way.width ?? 4) > 18)) continue;
-        // A corner whose arc runs over another carriageway (median gaps of dual carriageways,
-        // neighbouring junctions) keeps only the parts that are really at the roadside.
-        const visiblePaths = this.clipPolylineToDriveableRoads(
-          curb.points.map((point) => new THREE.Vector2(point.x, point.z)),
-          curbWidth / 2,
-          {
-            ignoreWayIds: curb.ways.map((way) => way.id),
-            clearance: 0.1,
-            skipJunctions: true,
-            excludeAreaKinds: OPEN_LANDSCAPE_AREA_KINDS,
-          }
-        );
-        for (const visiblePath of visiblePaths) {
-          const geometry = this.makeRoadStrip(visiblePath, curbWidth, style.y + curbHeight, curbHeight);
-          if (!geometry) continue;
-          const key = chunkKeyFor(junction.x, junction.z);
-          if (!geometries.has(key)) geometries.set(key, []);
-          geometries.get(key).push(geometry);
-        }
-      }
-    }
-
-    for (const parts of geometries.values()) {
-      const geometry = mergeGeometries(parts, false);
-      for (const part of parts) part.dispose();
-      if (!geometry) continue;
-      const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-        color: 0xb6b1a3,
-        roughness: 0.92,
-        side: THREE.DoubleSide,
+      const kerbed = points.map((point, index) => this.hasKerb(point.way, {
+        x: point.x + normals[index].x * 1.5,
+        z: point.z + normals[index].z * 1.5,
       }));
-      mesh.receiveShadow = true;
-      mesh.renderOrder = 8;
-      this.scene.add(mesh);
+      const profile = (index) => {
+        const p = points[index];
+        const n = normals[index];
+        return [
+          [p.x, ROAD_SURFACE_Y - 0.02, p.z],
+          [p.x, top - bevel, p.z],
+          [p.x + n.x * bevel, top, p.z + n.z * bevel],
+          [p.x + n.x * width, top, p.z + n.z * width],
+          [p.x + n.x * width, 0, p.z + n.z * width],
+        ];
+      };
+      const cap = (ring) => {
+        for (let k = 1; k < ring.length - 1; k++) positions.push(...ring[0], ...ring[k], ...ring[k + 1]);
+      };
+      const segmentCount = edge.closed ? count : count - 1;
+      let previousProfile = null;
+      for (let index = 0; index < segmentCount; index++) {
+        const next = (index + 1) % count;
+        if (!kerbed[index] || !kerbed[next]) {
+          if (previousProfile) cap(previousProfile);
+          previousProfile = null;
+          continue;
+        }
+        const a = previousProfile ?? profile(index);
+        if (!previousProfile) cap([...a].reverse());
+        const b = profile(next);
+        for (let k = 0; k < 4; k++) quad(a[k], b[k], b[k + 1], a[k + 1]);
+        previousProfile = b;
+      }
+      if (previousProfile && !edge.closed) cap(previousProfile);
     }
+    if (!positions.length) return;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.computeVertexNormals();
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+      color: 0xbab5a8,
+      roughness: 0.9,
+      side: THREE.DoubleSide,
+    }));
+    mesh.receiveShadow = true;
+    mesh.renderOrder = 8;
+    this.scene.add(mesh);
   }
 
   addRoadMarkings(ways, pois) {
@@ -1661,18 +2193,6 @@ export class GameWorld {
     this.scene.add(markings);
   }
 
-  /** True when (x, z) lies on a carriageway other than `wayId`, i.e. inside a junction. */
-  onOtherRoad(x, z, wayId, margin = 0.8) {
-    for (const segment of this.getNearbyDriveableRoadSegments(x, z)) {
-      if (segment.wayId === wayId) continue;
-      const radius = (segment.width ?? 4) / 2 + margin;
-      const a = { x: segment.a.x, z: segment.a.y };
-      const b = { x: segment.b.x, z: segment.b.y };
-      if (distanceToSegmentSquared(x, z, a, b) < radius * radius) return true;
-    }
-    return false;
-  }
-
   /**
    * Lane markings driven by OSM `lanes`: dashed centre line on two-way roads (P-1), dashed
    * lane dividers inside each direction, and turn arrows (P-8) from `turn:lanes*` painted
@@ -1712,7 +2232,7 @@ export class GameWorld {
           const end = Math.min(start + 4, length);
           const midX = a.x + (dx * (start + end)) / 2 / length;
           const midZ = a.z + (dz * (start + end)) / 2 / length;
-          if (this.onOtherRoad(midX, midZ, way.id)) continue;
+          if (this.roadNetwork?.inJunction(midX, midZ, way)) continue;
           for (const offset of offsets) {
             appendStrip(
               positions,
@@ -1926,6 +2446,12 @@ export class GameWorld {
       const geometry = new THREE.ShapeGeometry(this.createShapeWithHoles(points, area.holes));
       geometry.rotateX(Math.PI / 2);
       geometry.translate(0, 0.018, 0);
+      if (area.kind === "farmland") {
+        const crop = fieldCrop(area.outline ?? points);
+        const info = new Float32Array(geometry.attributes.position.count * 4);
+        for (let i = 0; i < info.length; i += 4) info.set([crop.crop, crop.dirX, crop.dirZ, crop.seed], i);
+        geometry.setAttribute("fieldInfo", new THREE.Float32BufferAttribute(info, 4));
+      }
       if (!geometries.has(key)) geometries.set(key, { kind: area.kind, parts: [] });
       geometries.get(key).parts.push(geometry);
       if (area.sport) {
@@ -1939,19 +2465,67 @@ export class GameWorld {
       if (!geometry) continue;
       const rank = AREA_RANKS[kind] ?? 1;
       const lawn = TEXTURED_AREA_KINDS.has(kind);
+      const farmland = kind === "farmland";
       const material = new THREE.MeshStandardMaterial({
-        color: lawn ? LAWN_TINTS[kind] ?? 0xffffff : AREA_COLORS[kind],
-        ...(lawn ? this.textureSet("lawn") : { map: kind === "farmland" ? this.fieldTexture : null }),
+        color: lawn ? LAWN_TINTS[kind] ?? 0xffffff : farmland ? 0xffffff : AREA_COLORS[kind],
+        ...(lawn ? this.textureSet("lawn") : {}),
         roughness: 1,
         side: THREE.DoubleSide,
       });
       if (lawn) material.userData.shader = "ground";
+      // Crops, rows and tramlines are drawn by the field shader from per-vertex field info.
+      if (farmland) material.userData.shader = "field";
       const mesh = new THREE.Mesh(geometry, material);
       mesh.receiveShadow = true;
       makeGroundLayer(mesh, (kind === "water" ? GROUND_ORDER.water : GROUND_ORDER.area) + rank);
       this.scene.add(mesh);
     }
     this.addSportDetails(sportDetails);
+    this.addAreaEdgeStrips(areas);
+  }
+
+  /**
+   * Strips along the real edges of whole polygons: grassy margins (miedze) inside fields and
+   * muddy banks around ponds. An edge belongs to the tile holding its midpoint, so strips of
+   * fields crossing tile borders are drawn exactly once.
+   */
+  addAreaEdgeStrips(areas) {
+    const seen = new Set();
+    const strips = { margin: [], bank: [] };
+    for (const area of areas) {
+      const type = area.kind === "farmland" ? "margin" : area.kind === "water" ? "bank" : null;
+      if (!type || !area.outline || seen.has(area.outline)) continue;
+      seen.add(area.outline);
+      // Margins run inside the field; banks outside the water (the shore).
+      const width = type === "margin" ? FIELD_MARGIN_WIDTH : 3;
+      strips[type].push(...polygonEdgeStrip(area.outline, type === "margin" ? width : -width, (x, z) => this.isInTile(x, z)));
+    }
+    if (strips.margin.length > 0) {
+      const mesh = new THREE.Mesh(stripGeometry(strips.margin), new THREE.MeshStandardMaterial({
+        color: 0xe4ead0,
+        ...this.textureSet("lawn"),
+        roughness: 1,
+        side: THREE.DoubleSide,
+      }));
+      mesh.material.userData.shader = "ground";
+      mesh.receiveShadow = true;
+      makeGroundLayer(mesh, GROUND_ORDER.area + AREA_RANKS.farmland + 0.5);
+      this.scene.add(mesh);
+    }
+    if (strips.bank.length > 0) {
+      // Wet mud at the waterline fading into the grass (vertex alpha 1 → 0).
+      const mesh = new THREE.Mesh(stripGeometry(strips.bank, true), new THREE.MeshStandardMaterial({
+        color: 0x6f6448,
+        vertexColors: true,
+        transparent: true,
+        roughness: 0.75,
+        side: THREE.DoubleSide,
+      }));
+      mesh.material.userData.shader = "ground";
+      mesh.receiveShadow = true;
+      makeGroundLayer(mesh, GROUND_ORDER.water - 0.5);
+      this.scene.add(mesh);
+    }
   }
 
   addSportDetails(sports) {
@@ -2023,9 +2597,76 @@ export class GameWorld {
     this.scene.add(mesh);
   }
 
+  /**
+   * Floor level of a building: the highest ground under its walls, so no wall sinks into the
+   * slope (the painted ground cannot hide it); a plinth covers the lower side.
+   */
+  buildingBase(footprint) {
+    if (this.terrain.flat) return 0;
+    let high = -Infinity;
+    for (const point of footprint) high = Math.max(high, this.heightAt(point.x, point.z));
+    return Number.isFinite(high) ? high : 0;
+  }
+
+  /** Plinth (cokół) quads under the walls of a levelled building, down into the ground. */
+  pushPlinth(target, footprint, base) {
+    if (this.terrain.flat) return;
+    for (let index = 0; index < footprint.length; index++) {
+      const a = footprint[index];
+      const b = footprint[(index + 1) % footprint.length];
+      const groundA = this.heightAt(a.x, a.z);
+      const groundB = this.heightAt(b.x, b.z);
+      if (base - Math.min(groundA, groundB) < 0.04) continue;
+      const top = base + 0.06;
+      target.push(
+        a.x, top, a.z, b.x, top, b.z, b.x, groundB - 0.2, b.z,
+        a.x, top, a.z, b.x, groundB - 0.2, b.z, a.x, groundA - 0.2, a.z
+      );
+    }
+  }
+
+  addPlinths(positions) {
+    if (!positions.length) return;
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.computeVertexNormals();
+    const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+      color: 0x8d8a83,
+      roughness: 1,
+      side: THREE.DoubleSide,
+    }));
+    mesh.receiveShadow = true;
+    mesh.name = "plinths";
+    this.scene.add(mesh);
+    this.physics?.addTrimesh?.(
+      new Float32Array(positions),
+      Uint32Array.from({ length: positions.length / 3 }, (_, index) => index),
+      { friction: 0.1, restitution: 0 }
+    );
+  }
+
   addBuildings(buildings) {
     const chunks = new Map();
+    // A building stands level: everything made for it is raised to its floor (buildingBase),
+    // and a plinth fills the gap to lower ground along its walls.
+    const plinths = [];
+    let levelling = null;
+    const flushLevel = () => {
+      if (levelling?.base) {
+        const { chunk, base, counts, signs } = levelling;
+        for (const [key, list] of Object.entries(chunk)) {
+          for (const item of list.slice(counts[key])) {
+            if (item.isBufferGeometry) item.translate(0, base, 0);
+            else if (item.position) item.position[1] += base;
+            else item.y += base;
+          }
+        }
+        for (const sign of this.pendingShopSigns?.slice(signs) ?? []) sign.y += base;
+      }
+      levelling = null;
+    };
     for (const building of buildings) {
+      flushLevel();
       if (building.points.length < 4) continue;
       const footprint = building.points.map((point) => this.geoToLocal(point.lon, point.lat));
       const shape = this.createShapeWithHoles(footprint, building.holes);
@@ -2043,6 +2684,13 @@ export class GameWorld {
         });
       }
       const chunk = chunks.get(chunkKey);
+      const base = this.buildingBase(footprint);
+      levelling = {
+        chunk,
+        base,
+        counts: Object.fromEntries(Object.entries(chunk).map(([key, list]) => [key, list.length])),
+        signs: this.pendingShopSigns?.length ?? 0,
+      };
       const kind = building.kind ?? "yes";
       const color = this.buildingColorVariant(building.color ?? 0xc0a68d, building.id ?? 1);
       const id = building.id ?? 1;
@@ -2050,6 +2698,7 @@ export class GameWorld {
       const geometry = this.buildWallGeometry(footprint, { ...building, parapet: massing.parapet }, color, kind);
       if (!geometry) continue;
       chunk.buildings.push(geometry);
+      this.pushPlinth(plinths, footprint, base);
 
       let doorEdgeIndex = -1;
       if (building.shop) {
@@ -2209,6 +2858,8 @@ export class GameWorld {
       }
     }
 
+    flushLevel();
+    this.addPlinths(plinths);
     for (const chunk of chunks.values()) {
       if (chunk.buildings.length) {
         const geometry = mergeGeometries(chunk.buildings, false);
@@ -2879,13 +3530,10 @@ export class GameWorld {
       const species = String(tree.species ?? "").toLowerCase();
       const leafType = tree.leafType ??
         (tree.leafCycle === "evergreen" || /pine|spruce|fir|larch/.test(species) ? "needleleaved" : null);
-      return { ...point, scale: tree.scale ?? 1, leafType, species, seed: index + 1, detailedModel: true };
+      return { ...point, scale: tree.scale ?? 1, leafType, species, seed: index + 1 };
     });
-    const generatedTrees = this.generateForestTrees(areas, validTrees).map((tree) => ({
-      ...tree,
-      detailedModel: deterministicUnit(tree.seed + 83) > 0.8,
-    }));
-    const allTrees = [...mappedTrees, ...generatedTrees];
+    // Every tree — mapped or generated — is one of the two GLB models (oak or pine).
+    const allTrees = [...mappedTrees, ...this.generateForestTrees(areas, validTrees), ...(this.pendingGardenTrees ?? [])];
     if (!allTrees.length) return;
 
     const [oakParts, pineParts] = await Promise.all([
@@ -2902,14 +3550,13 @@ export class GameWorld {
         roughness: 0.95,
       });
       material.userData.shader = "impostor";
-      material.userData.shaderParams = { frames: 8 };
+      material.userData.shaderParams = { frames: 8, deciduous: species === "oak" };
       impostors[species] = {
         geometry: new THREE.PlaneGeometry(bounds.width, bounds.height).translate(0, bounds.centerY, 0),
         material,
       };
     }
     const detailedTrees = new Map();
-    const simpleTrees = [];
     const dummy = new THREE.Object3D();
     for (const tree of allTrees) {
       const leafType = String(tree.leafType ?? "").toLowerCase();
@@ -2918,11 +3565,6 @@ export class GameWorld {
         (leafType === "" && deterministicUnit(tree.seed) > 0.68)
         ? "pine"
         : "oak";
-      if (!tree.detailedModel) {
-        simpleTrees.push({ ...tree, treeSpecies });
-        continue;
-      }
-
       const key = chunkKeyFor(tree.x, tree.z);
       if (!detailedTrees.has(key)) detailedTrees.set(key, { oak: [], pine: [] });
       const baseScale = (treeSpecies === "pine" ? 2.05 : 1.08) * (tree.scale ?? 1);
@@ -2969,63 +3611,6 @@ export class GameWorld {
         card.computeBoundingSphere();
         this.scene.add(card);
         this.registerTreeBatch(card, { capacity: placements.length, castsShadows: false });
-      }
-    }
-
-    if (simpleTrees.length === 0) return;
-    const simpleTreeChunks = new Map();
-    for (const tree of simpleTrees) {
-      const key = chunkKeyFor(tree.x, tree.z);
-      if (!simpleTreeChunks.has(key)) simpleTreeChunks.set(key, { oak: [], pine: [] });
-      simpleTreeChunks.get(key)[tree.treeSpecies].push(tree);
-    }
-
-    const tint = new THREE.Color();
-    const trunkGeometry = new THREE.CylinderGeometry(0.18, 0.25, 1, 7);
-    const crownGeometry = {
-      oak: new THREE.SphereGeometry(2.55, 8, 6),
-      pine: new THREE.ConeGeometry(2.35, 8.2, 8),
-    };
-    const trunkMaterial = new THREE.MeshStandardMaterial({ color: 0x66513a, roughness: 1 });
-    const crownMaterial = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1 });
-    crownMaterial.userData.shader = "crownWind";
-    for (const speciesTrees of simpleTreeChunks.values()) {
-      for (const species of ["oak", "pine"]) {
-        const placements = speciesTrees[species].sort((a, b) =>
-          deterministicUnit(a.seed + 997) - deterministicUnit(b.seed + 997)
-        );
-        if (placements.length === 0) continue;
-        const isPine = species === "pine";
-        const trunk = new THREE.InstancedMesh(trunkGeometry, trunkMaterial, placements.length);
-        const crown = new THREE.InstancedMesh(crownGeometry[species], crownMaterial, placements.length);
-        placements.forEach((tree, index) => {
-          const scale = tree.scale ?? 1;
-          dummy.position.set(tree.x, 2.4 * scale, tree.z);
-          dummy.scale.set(scale, 4.8 * scale, scale);
-          dummy.rotation.set(0, 0, 0);
-          dummy.updateMatrix();
-          trunk.setMatrixAt(index, dummy.matrix);
-
-          dummy.position.set(tree.x, (isPine ? 7.1 : 7.4) * scale, tree.z);
-          dummy.scale.set(isPine ? scale : 1.05 * scale, isPine ? scale : 1.15 * scale, scale);
-          dummy.rotation.set(0, deterministicUnit(tree.seed + 8) * Math.PI * 2, 0);
-          dummy.updateMatrix();
-          crown.setMatrixAt(index, dummy.matrix);
-          const colors = isPine
-            ? [0x315e3d, 0x3e7045, 0x4b7646]
-            : [0x3f7043, 0x4d7b49, 0x5d8050];
-          tint.setHex(colors[Math.floor(deterministicUnit(tree.seed + 3) * colors.length)]);
-          crown.setColorAt(index, tint);
-        });
-
-        for (const mesh of [trunk, crown]) {
-          mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
-          mesh.instanceMatrix.needsUpdate = true;
-          if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-          mesh.castShadow = false;
-          this.scene.add(mesh);
-          this.registerTreeBatch(mesh, { capacity: placements.length, castsShadows: false });
-        }
       }
     }
   }
@@ -3157,6 +3742,16 @@ export class GameWorld {
             const seed = areaIndex * 100000 + row * 1000 + column;
             const px = x + (deterministicUnit(seed + 11) - 0.5) * 2.8;
             const pz = z + (deterministicUnit(seed + 23) - 0.5) * 2.8;
+            // Forests: young, lower trees along the edge (okrajek) and grassy glades inside.
+            let edgeScale = 1;
+            if (area.kind === "forest" && this.isInTile(px, pz)) {
+              const edge = distanceToRing(px, pz, polygon);
+              if (edge > 25 && isForestClearing(px, pz)) {
+                column++;
+                continue;
+              }
+              edgeScale = 0.55 + 0.45 * smoothstep(0, 15, edge);
+            }
             if (this.isInTile(px, pz) && pointInPolygon(px, pz, polygon) &&
               !holes.some((hole) => pointInPolygon(px, pz, hole)) &&
               isClear(px, pz)) {
@@ -3171,7 +3766,7 @@ export class GameWorld {
                 z: pz,
                 scale: area.kind === "residential" || area.kind === "orchard"
                   ? 0.45 + deterministicUnit(seed + 47) * 0.35
-                  : 0.82 + deterministicUnit(seed + 47) * 0.72,
+                  : (0.82 + deterministicUnit(seed + 47) * 0.72) * edgeScale,
                 leafType,
                 seed,
               });
@@ -3182,6 +3777,40 @@ export class GameWorld {
           row++;
         }
       });
+    // Lone trees on field margins (miedze): every ~35 m along a field's edge, now and then.
+    (areas ?? []).filter((area) => area.kind === "farmland" && area.points.length >= 4).forEach((area, areaIndex) => {
+      const { points: outline, minX, maxX, minZ, maxZ } = this.localFeature(area);
+      if (!this.boxTouchesTile(minX, maxX, minZ, maxZ, 2)) return;
+      let signedArea = 0;
+      for (let i = 0; i < outline.length; i++) {
+        const a = outline[i];
+        const b = outline[(i + 1) % outline.length];
+        signedArea += a.x * b.z - b.x * a.z;
+      }
+      const inward = signedArea < 0 ? 1 : -1;
+      for (let i = 0; i < outline.length; i++) {
+        const a = outline[i];
+        const b = outline[(i + 1) % outline.length];
+        const length = Math.hypot(b.x - a.x, b.z - a.z);
+        if (length < 20) continue;
+        const d = { x: (b.x - a.x) / length, z: (b.z - a.z) / length };
+        for (let along = 17; along < length - 5; along += 35) {
+          const seed = 7000000 + areaIndex * 10007 + i * 131 + Math.round(along);
+          if (deterministicUnit(seed) > 0.12) continue;
+          const x = a.x + d.x * along + d.z * inward * 1.1;
+          const z = a.z + d.z * along - d.x * inward * 1.1;
+          if (!this.isInTile(x, z) || !isClear(x, z)) continue;
+          generated.push({
+            x,
+            z,
+            scale: 0.6 + deterministicUnit(seed + 47) * 0.4,
+            leafType: deterministicUnit(seed + 31) > 0.85 ? "needleleaved" : "broadleaved",
+            seed,
+          });
+          addToGrid(existingGrid, keyFor(x, z), { x, z });
+        }
+      }
+    });
     for (const way of nearbyWays) {
       if (!["residential", "unclassified", "tertiary", "tertiary_link"].includes(way.type) ||
         way.points.length < 2 || generated.length >= 18000) continue;
@@ -3293,23 +3922,14 @@ export class GameWorld {
       const style = barrierStyles[barrier.type] ?? barrierStyles.fence;
       const height = barrier.height ?? style.height;
       const points = this.toLocalPolyline(barrier.points);
+      // Guard rails are swept steel beams on posts (addGuardRails).
+      if (barrier.type === "guard_rail") continue;
       if (barrier.type === "hedge") hedges.push({ points, height, width: barrier.width ?? style.width });
       else if (barrier.type === "fence" || !barrierStyles[barrier.type]) fences.push({ points, height });
       else pushGrouped(raised, points, style.color, this.makeRoadStrip(points, style.width, height, height, 0));
     }
     this.addHedges(hedges);
     this.addFences(fences);
-
-    // Bridges get parapets along both edges.
-    for (const way of ways) {
-      if (!way.bridge || way.points.length < 2) continue;
-      const points = this.toLocalPolyline(way.points);
-      const halfWidth = (way.width ?? 4) / 2 + 0.2;
-      for (const side of [-1, 1]) {
-        const edge = offsetPolyline(points, side * halfWidth);
-        pushGrouped(raised, edge, 0xa9a69c, this.makeRoadStrip(edge, 0.3, 1.1, 1, 0));
-      }
-    }
 
     this.addMergedMeshes(flat, {}, {
       groundOrder: (color) => color === 0x7b756a
@@ -3318,6 +3938,845 @@ export class GameWorld {
     });
     this.addMergedMeshes(raised, { roughness: 0.9 }, { castShadow: true });
     this.addPowerLines(powerLines);
+  }
+
+  /**
+   * Bridges as structures, at the absolute height of their deck (terrain.js): a concrete slab
+   * under the deck whose edge shows wherever the ground falls away, a cornice along both edges
+   * carrying a steel railing (road and foot bridges) or steel plate girders (railway bridges),
+   * and abutment walls where the open span begins. The deck and its edges get a collider.
+   */
+  addBridges(ways, railways) {
+    const concrete = [];
+    const steel = [];
+    const collider = [];
+    const deckAt = (x, z) => this.terrain.surfaceHeight(x, z);
+    const groundAt = (x, z) => this.heightAt(x, z);
+    const quad = (target, a, b, c, d) => target.push(...a, ...b, ...c, ...a, ...c, ...d);
+    // Vertical box bar along consecutive samples: `bottom`/`top` relative to each deck height.
+    const bar = (target, samples, offset, width, bottom, top) => {
+      for (let index = 1; index < samples.length; index++) {
+        const [a, b] = [samples[index - 1], samples[index]];
+        const at = (s, side, y) => [s.x + s.nx * (offset + side * width / 2), s.deck + y, s.z + s.nz * (offset + side * width / 2)];
+        quad(target, at(a, -1, bottom), at(b, -1, bottom), at(b, -1, top), at(a, -1, top));
+        quad(target, at(a, 1, bottom), at(b, 1, bottom), at(b, 1, top), at(a, 1, top));
+        quad(target, at(a, -1, top), at(b, -1, top), at(b, 1, top), at(a, 1, top));
+        quad(target, at(a, -1, bottom), at(b, -1, bottom), at(b, 1, bottom), at(a, 1, bottom));
+      }
+    };
+    const box = (target, centre, along, sizeAlong, sizeAcross, bottom, top) => {
+      const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([u, v]) => [
+        centre.x + along.x * u * sizeAlong / 2 - along.z * v * sizeAcross / 2,
+        centre.z + along.z * u * sizeAlong / 2 + along.x * v * sizeAcross / 2,
+      ]);
+      for (let k = 0; k < 4; k++) {
+        const [p, q] = [corners[k], corners[(k + 1) % 4]];
+        quad(target, [p[0], bottom, p[1]], [q[0], bottom, q[1]], [q[0], top, q[1]], [p[0], top, p[1]]);
+      }
+      quad(target, ...corners.map(([x, z]) => [x, top, z]));
+    };
+    const sampled = (points) => {
+      const line = resamplePolyline(points, 1.5);
+      return line.map((point, index) => {
+        const previous = line[Math.max(0, index - 1)];
+        const next = line[Math.min(line.length - 1, index + 1)];
+        const direction = normalize2(next.x - previous.x, next.z - previous.z);
+        return { x: point.x, z: point.z, dx: direction.x, dz: direction.z, nx: direction.z, nz: -direction.x, deck: deckAt(point.x, point.z) };
+      });
+    };
+    for (const [list, isRail] of [[ways, false], [railways, true]]) {
+      for (const way of list) {
+        if (!way.bridge || way.points.length < 2) continue;
+        const samples = sampled(way.points.map((point) => this.geoToLocal(point.lon, point.lat)));
+        if (samples.length < 2) continue;
+        const halfWidth = bridgeHalfWidth(way, isRail);
+        const outer = halfWidth + BRIDGE.cornice;
+        const top = BRIDGE.corniceHeight;
+        // Slab edge and underside reach down to the slab depth, never below the ground.
+        const under = (s, offset) => Math.min(s.deck + top, Math.max(s.deck - BRIDGE.slab, groundAt(s.x + s.nx * offset, s.z + s.nz * offset)));
+        for (let index = 1; index < samples.length; index++) {
+          const [a, b] = [samples[index - 1], samples[index]];
+          const at = (s, offset, y) => [s.x + s.nx * offset, y, s.z + s.nz * offset];
+          for (const side of [-1, 1]) {
+            const inner = side * (halfWidth - 0.05);
+            const edge = side * outer;
+            quad(concrete, at(a, inner, a.deck + ROAD_SURFACE_Y - 0.03), at(b, inner, b.deck + ROAD_SURFACE_Y - 0.03), at(b, inner, b.deck + top), at(a, inner, a.deck + top));
+            quad(concrete, at(a, inner, a.deck + top), at(b, inner, b.deck + top), at(b, edge, b.deck + top), at(a, edge, a.deck + top));
+            quad(concrete, at(a, edge, a.deck + top), at(b, edge, b.deck + top), at(b, edge, under(b, edge)), at(a, edge, under(a, edge)));
+            // Collider: deck to the railing, and the railing as a wall.
+            quad(collider, at(a, 0, a.deck + ROAD_SURFACE_Y), at(b, 0, b.deck + ROAD_SURFACE_Y), at(b, edge, b.deck + ROAD_SURFACE_Y), at(a, edge, a.deck + ROAD_SURFACE_Y));
+            quad(collider, at(a, edge, a.deck), at(b, edge, b.deck), at(b, edge, b.deck + top + BRIDGE.railing), at(a, edge, a.deck + top + BRIDGE.railing));
+          }
+          // Underside, where the ground has fallen away below the slab.
+          if (Math.max(a.deck - groundAt(a.x, a.z), b.deck - groundAt(b.x, b.z)) > BRIDGE.slab) {
+            for (const [from, to] of [[-outer, 0], [0, outer]]) {
+              quad(concrete, at(a, from, under(a, from)), at(b, from, under(b, from)), at(b, to, under(b, to)), at(a, to, under(a, to)));
+            }
+          }
+        }
+        for (const side of [-1, 1]) {
+          const offset = side * (halfWidth + BRIDGE.cornice / 2);
+          if (isRail) {
+            // Plate girders (blachownice) along both sides.
+            bar(steel, samples, side * (halfWidth + 0.2), 0.2, -BRIDGE.slab + 0.1, top + 1.0);
+            continue;
+          }
+          bar(steel, samples, offset, 0.07, top + BRIDGE.railing - 0.06, top + BRIDGE.railing);
+          bar(steel, samples, offset, 0.05, top + 0.45, top + 0.5);
+          let travelled = BRIDGE.postSpacing;
+          for (let index = 0; index < samples.length; index++) {
+            if (index > 0) travelled += Math.hypot(samples[index].x - samples[index - 1].x, samples[index].z - samples[index - 1].z);
+            if (travelled < BRIDGE.postSpacing && index < samples.length - 1) continue;
+            travelled = 0;
+            const s = samples[index];
+            box(steel, { x: s.x + s.nx * offset, z: s.z + s.nz * offset }, { x: s.dx, z: s.dz }, 0.08, 0.08, s.deck + top, s.deck + top + BRIDGE.railing);
+          }
+        }
+        // Abutments (przyczółki): a wall across the bridge where the open span begins, on
+        // both banks. Found along the whole way so that tiles agree.
+        const feature = (isRail ? this.mapRailways : this.mapWays).find((candidate) => candidate.points.includes(way.points[0])) ?? way;
+        const whole = sampled(this.localFeature(feature).points);
+        const open = whole.map((s) => s.deck - groundAt(s.x, s.z) > BRIDGE.slab + 0.15);
+        const first = open.indexOf(true);
+        const last = open.lastIndexOf(true);
+        if (first < 0) continue;
+        for (const index of new Set([first, last])) {
+          const s = whole[index];
+          if (!this.isInTile(s.x, s.z)) continue;
+          const sign = index === first ? -1 : 1;
+          const centre = { x: s.x + s.dx * sign * 0.25, z: s.z + s.dz * sign * 0.25 };
+          let low = Infinity;
+          for (const offset of [-outer, 0, outer]) low = Math.min(low, groundAt(centre.x + s.nx * offset, centre.z + s.nz * offset));
+          box(concrete, centre, { x: s.dx, z: s.dz }, 0.5, outer * 2, low - 0.3, s.deck - BRIDGE.slab + 0.05);
+        }
+      }
+    }
+    const meshOf = (positions, material, name) => {
+      if (!positions.length) return;
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+      geometry.computeVertexNormals();
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.name = name;
+      this.scene.add(mesh);
+    };
+    meshOf(concrete, new THREE.MeshStandardMaterial({ color: 0xb4b0a6, roughness: 0.95, side: THREE.DoubleSide }), "bridges");
+    meshOf(steel, new THREE.MeshStandardMaterial({ color: 0x59636a, roughness: 0.55, metalness: 0.5, side: THREE.DoubleSide }), "bridgeRailings");
+    if (collider.length) {
+      this.physics?.addTrimesh?.(
+        new Float32Array(collider),
+        Uint32Array.from({ length: collider.length / 3 }, (_, index) => index),
+        { friction: 0, restitution: 0 }
+      );
+    }
+  }
+
+  /** Unit direction of `way` at its segment nearest to (x, z). */
+  wayDirectionAt(way, x, z) {
+    const points = this.localFeature(way).points;
+    let best = null;
+    for (let index = 1; index < points.length; index++) {
+      const a = points[index - 1];
+      const b = points[index];
+      const distance = distanceToSegmentSquared(x, z, a, b);
+      if (!best || distance < best.distance) best = { distance, a, b };
+    }
+    if (!best) return null;
+    return normalize2(best.b.x - best.a.x, best.b.z - best.a.z);
+  }
+
+  /**
+   * Steel W-beam guard rails (bariery energochłonne): along the median of every dual
+   * carriageway and wherever OSM maps `barrier=guard_rail`. Beams sit on posts every 2 m
+   * and are ramped down to the ground over the last 4 m of a run. Runs are computed from
+   * the whole road, so neighbouring tiles continue them seamlessly.
+   */
+  /**
+   * Shallow ditches beside country roads without kerbs: a dark, damp strip fading into the
+   * verge. Where another road or a driveway crosses, the ditch stops; short gaps get concrete
+   * culvert heads (przepusty) at both ends.
+   */
+  addRoadsideDitches(surface) {
+    const network = this.roadNetwork;
+    if (!network) return;
+    const outward = (point) => {
+      const e = 0.05;
+      return normalize2(
+        network.distance(point.x + e, point.z) - network.distance(point.x - e, point.z),
+        network.distance(point.x, point.z + e) - network.distance(point.x, point.z - e)
+      );
+    };
+    const strips = [];
+    const culverts = [];
+    for (const edge of surface.edges) {
+      const points = resamplePolyline(edge.points, 2);
+      if (points.length < 2) continue;
+      const samples = points.map((point) => {
+        const normal = outward(point);
+        const centre = { x: point.x + normal.x * DITCH.centre, z: point.z + normal.z * DITCH.centre };
+        const way = point.way;
+        // A junction, driveway or other road where the ditch has to pass under (culvert).
+        const cut = !way || !COUNTRY_ROAD_TYPES.has(way.type) || network.inJunction(point.x, point.z, way) ||
+          network.distance(centre.x, centre.z) < DITCH.centre - 0.4;
+        const ok = !cut && !this.hasKerb(way, centre) &&
+          this.isInsideContextArea(centre, DITCH_AREA_KINDS) &&
+          network.distance(point.x + normal.x * DITCH.outer, point.z + normal.z * DITCH.outer) > DITCH.outer - 0.6 &&
+          !this.pointNearBuilding(centre.x, centre.z, 2);
+        return { point, normal, centre, ok, cut };
+      });
+      // Runs of ditch; a run ending at a cut (junction, driveway) gets a culvert head there.
+      let run = null;
+      for (let index = 0; index < samples.length; index++) {
+        const sample = samples[index];
+        if (sample.ok) {
+          run ??= { samples: [], headStart: Boolean(samples[index - 1]?.cut), headEnd: false };
+          run.samples.push(sample);
+          continue;
+        }
+        if (run) {
+          run.headEnd = sample.cut;
+          if (run.samples.length >= 3) strips.push(run);
+        }
+        run = null;
+      }
+      if (run && run.samples.length >= 3) strips.push(run);
+    }
+    // Cross-section (offset from the road edge, depth): grassy banks and a 0.9 m flat bottom.
+    const profile = [[DITCH.inner, 0], [1.45, -DITCH.depth], [2.35, -DITCH.depth], [DITCH.outer, 0]];
+    // Ends rise to the ground over two samples, so a run never ends in an open cut.
+    const depthScale = (run, index) => Math.min(1, index / 2, (run.samples.length - 1 - index) / 2);
+    for (const run of strips) {
+      const along = (sample, sign) => ({ x: sample.normal.z * sign, z: -sample.normal.x * sign });
+      const n = run.samples.length;
+      if (run.headStart) culverts.push({ sample: run.samples[1], depth: depthScale(run, 1), along: along(run.samples[1], -1) });
+      if (run.headEnd) culverts.push({ sample: run.samples[n - 2], depth: depthScale(run, n - 2), along: along(run.samples[n - 2], 1) });
+    }
+    // Ditches of two roads meeting at a corner end at one shared pipe.
+    for (let index = culverts.length - 1; index >= 0; index--) {
+      const { centre } = culverts[index].sample;
+      if (culverts.some((other, k) => k < index && Math.hypot(other.sample.centre.x - centre.x, other.sample.centre.z - centre.z) < 5)) {
+        culverts.splice(index, 1);
+      }
+    }
+    if (strips.length) {
+      const positions = [];
+      const colors = [];
+      const uvs = [];
+      const mask = [];
+      const at = (sample, offset, y) => [sample.point.x + sample.normal.x * offset, y, sample.point.z + sample.normal.z * offset];
+      // Damp, darker soil and grass towards the bottom.
+      const shade = (depth) => 1 - 0.22 * Math.min(1, -depth / DITCH.depth);
+      for (const run of strips) {
+        for (let index = 1; index < run.samples.length; index++) {
+          const a = run.samples[index - 1];
+          const b = run.samples[index];
+          const scaleA = depthScale(run, index - 1);
+          const scaleB = depthScale(run, index);
+          for (let k = 0; k < profile.length - 1; k++) {
+            const corners = [
+              [a, k, scaleA], [b, k, scaleB], [b, k + 1, scaleB],
+              [a, k, scaleA], [b, k + 1, scaleB], [a, k + 1, scaleA],
+            ];
+            for (const [sample, row, scale] of corners) {
+              const [offset, depth] = profile[row];
+              const point = at(sample, offset, depth * scale);
+              positions.push(...point);
+              uvs.push(point[0], point[2]);
+              const value = shade(depth * scale);
+              colors.push(value, value * 1.02, value * 0.95);
+            }
+          }
+          // Depth-only ground beside the ditch (over the road edge and the far verge), so its
+          // near bank hides the bottom although the painted ground itself writes no depth.
+          for (const [from, to, yFrom, yTo] of [[-2.5, DITCH.inner, ROAD_SURFACE_Y, 0], [DITCH.outer, DITCH.outer + 1.8, 0, 0]]) {
+            mask.push(...at(a, from, yFrom), ...at(b, from, yFrom), ...at(b, to, yTo));
+            mask.push(...at(a, from, yFrom), ...at(b, to, yTo), ...at(a, to, yTo));
+          }
+        }
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+      geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+      geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+      geometry.computeVertexNormals();
+      const material = new THREE.MeshStandardMaterial({
+        color: LAWN_TINTS.ground,
+        ...this.textureSet("lawn"),
+        vertexColors: true,
+        roughness: 1,
+        side: THREE.DoubleSide,
+      });
+      material.userData.shader = "ground";
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.receiveShadow = true;
+      // After the painted ground layers, before everything standing on the ground.
+      mesh.renderOrder = GROUND_ORDER.marking + 51;
+      mesh.userData.drape = "terrain";
+      mesh.name = "ditches";
+      const maskGeometry = new THREE.BufferGeometry();
+      maskGeometry.setAttribute("position", new THREE.Float32BufferAttribute(mask, 3));
+      const maskMesh = new THREE.Mesh(maskGeometry, new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide }));
+      maskMesh.renderOrder = GROUND_ORDER.marking + 50;
+      maskMesh.userData.drape = "terrain";
+      maskMesh.name = "ditchMask";
+      this.scene.add(maskMesh, mesh);
+    }
+    const heads = culverts.filter(({ sample }) => this.isInTile(sample.centre.x, sample.centre.z));
+    if (heads.length) {
+      // Concrete ring of a culvert pipe (0.6 m bore) set into the ditch, axis along the ditch.
+      const ring = new THREE.CylinderGeometry(0.42, 0.42, 0.25, 14, 1, true);
+      const inner = new THREE.CylinderGeometry(0.32, 0.32, 0.25, 14, 1, true);
+      inner.scale(-1, 1, 1);
+      const lip = new THREE.RingGeometry(0.32, 0.42, 14).rotateX(-Math.PI / 2).translate(0, 0.125, 0);
+      const geometry = mergeGeometries([ring, inner, lip], false);
+      geometry.rotateX(Math.PI / 2);
+      geometry.translate(0, 0.12, 0);
+      const mesh = new THREE.InstancedMesh(geometry, new THREE.MeshStandardMaterial({ color: 0x9d9a92, roughness: 0.92, side: THREE.DoubleSide }), heads.length);
+      const dummy = new THREE.Object3D();
+      heads.forEach(({ sample, depth, along }, index) => {
+        // Pipe axis along the ditch, its bottom in the ditch bottom.
+        dummy.position.set(sample.centre.x, -DITCH.depth * depth + 0.3 - 0.12, sample.centre.z);
+        dummy.rotation.set(0, Math.atan2(along.x, along.z), 0);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(index, dummy.matrix);
+      });
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.name = "culverts";
+      this.scene.add(mesh);
+    }
+  }
+
+  /**
+   * White guide posts (U-1a) every 50 m along both sides of country roads outside built-up
+   * areas: a black band near the top and a reflector facing the traffic (red on the right,
+   * white on the left). Spaced along each way from its start, so tiles agree on positions.
+   */
+  addGuidePosts(rect) {
+    const network = this.roadNetwork;
+    if (!network) return;
+    const posts = { right: [], left: [] };
+    for (const way of this.featuresNear(this.mapWays ?? [], rect, 4)) {
+      if (!COUNTRY_ROAD_TYPES.has(way.type) || way.type === "residential") continue;
+      if (UNPAVED_SURFACES.has(String(way.surface ?? "").toLowerCase())) continue;
+      const points = this.localFeature(way).points;
+      let travelled = 0;
+      let next = GUIDE_POST_SPACING / 2;
+      for (let index = 1; index < points.length; index++) {
+        const a = points[index - 1];
+        const b = points[index];
+        const length = Math.hypot(b.x - a.x, b.z - a.z);
+        while (next <= travelled + length) {
+          const t = (next - travelled) / length;
+          next += GUIDE_POST_SPACING;
+          const dir = normalize2(b.x - a.x, b.z - a.z);
+          const x = a.x + (b.x - a.x) * t;
+          const z = a.z + (b.z - a.z) * t;
+          const offset = (way.width ?? 6) / 2 + 0.75;
+          for (const side of [1, -1]) {
+            // Right of the drawing direction is (-dz, dx) in the local frame.
+            const px = x - dir.z * offset * side;
+            const pz = z + dir.x * offset * side;
+            if (!this.isInTile(px, pz)) continue;
+            const clearance = network.distance(px, pz);
+            if (clearance < 0.45 || clearance > 1.4) continue;
+            if (!this.isInsideContextArea({ x: px, z: pz }, DITCH_AREA_KINDS)) continue;
+            if (this.pointNearBuilding(px, pz, 3)) continue;
+            // Reflector faces the traffic driving on this side (right-hand traffic).
+            const facing = side === 1 ? { x: -dir.x, z: -dir.z } : { x: dir.x, z: dir.z };
+            posts[side === 1 ? "right" : "left"].push({ x: px, z: pz, angle: Math.atan2(facing.x, facing.z) });
+            if (way.oneway) break;
+          }
+        }
+        travelled += length;
+      }
+    }
+    for (const [side, list] of Object.entries(posts)) {
+      if (!list.length) continue;
+      const mesh = new THREE.InstancedMesh(guidePostGeometry(side === "right"), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5 }), list.length);
+      const dummy = new THREE.Object3D();
+      list.forEach(({ x, z, angle }, index) => {
+        dummy.position.set(x, 0, z);
+        dummy.rotation.set(0, angle, 0);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(index, dummy.matrix);
+      });
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      mesh.castShadow = true;
+      mesh.name = "guidePosts";
+      this.scene.add(mesh);
+    }
+  }
+
+  addGuardRails(rect) {
+    if (!this.roadNetwork) return;
+    const ways = this.featuresNear(this.mapWays ?? [], rect, 30)
+      .filter(isDualCarriagewayCandidate)
+      .map((way) => ({ way, points: this.localFeature(way).points }));
+    const runs = findMedianRails(this.roadNetwork, ways, (way, x, z) => this.wayDirectionAt(way, x, z));
+    for (const barrier of this.featuresNear(this.mapBarriers ?? [], rect, 1)) {
+      if (barrier.type !== "guard_rail") continue;
+      const points = this.localFeature(barrier).points;
+      const lengths = [0];
+      for (let index = 1; index < points.length; index++) {
+        lengths.push(lengths[index - 1] + Math.hypot(points[index].x - points[index - 1].x, points[index].z - points[index - 1].z));
+      }
+      runs.push({ points, lengths });
+    }
+    if (!runs.length) return;
+
+    const positions = [];
+    const posts = [];
+    const beam = [[0.1, 0.44], [0.155, 0.5], [0.12, 0.595], [0.155, 0.69], [0.1, 0.75]];
+    for (const run of runs) {
+      const { points, lengths } = run;
+      const total = lengths.at(-1);
+      if (total < 4) continue;
+      const ramp = (index) => Math.max(0, Math.min(1, lengths[index] / 4, (total - lengths[index]) / 4));
+      const side = points.map((point, index) => {
+        const previous = points[Math.max(0, index - 1)];
+        const next = points[Math.min(points.length - 1, index + 1)];
+        const dir = normalize2(next.x - previous.x, next.z - previous.z);
+        return { x: -dir.z, z: dir.x };
+      });
+      const profile = (index, sign) => beam.map(([offset, y]) => [
+        points[index].x + side[index].x * offset * sign,
+        y * ramp(index),
+        points[index].z + side[index].z * offset * sign,
+      ]);
+      for (let index = 1; index < points.length; index++) {
+        const a = points[index - 1];
+        const b = points[index];
+        if (!this.isInTile((a.x + b.x) / 2, (a.z + b.z) / 2)) continue;
+        for (const sign of [1, -1]) {
+          const from = profile(index - 1, sign);
+          const to = profile(index, sign);
+          for (let k = 0; k < beam.length - 1; k++) {
+            positions.push(...from[k], ...to[k], ...to[k + 1], ...from[k], ...to[k + 1], ...from[k + 1]);
+          }
+        }
+      }
+      points.forEach((point, index) => {
+        const height = 0.75 * ramp(index);
+        if (height > 0.25 && this.isInTile(point.x, point.z)) {
+          posts.push({ x: point.x, z: point.z, height: height + 0.05, angle: Math.atan2(side[index].x, side[index].z) });
+        }
+      });
+    }
+    const material = new THREE.MeshStandardMaterial({ color: 0xb4b9ba, roughness: 0.38, metalness: 0.65, side: THREE.DoubleSide });
+    if (positions.length) {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+      geometry.computeVertexNormals();
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.scene.add(mesh);
+    }
+    if (posts.length) {
+      const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(0.12, 1, 0.1).translate(0, 0.5, 0), material, posts.length);
+      const dummy = new THREE.Object3D();
+      posts.forEach(({ x, z, height, angle }, index) => {
+        dummy.position.set(x, 0, z);
+        dummy.rotation.set(0, angle, 0);
+        dummy.scale.set(1, height, 1);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(index, dummy.matrix);
+      });
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      mesh.castShadow = true;
+      this.scene.add(mesh);
+    }
+  }
+
+  /** Whether detached houses at (x, z) get fenced gardens (by the land use there). */
+  isPlotArea(x, z) {
+    for (const area of this.featuresNear(this.mapAreas ?? [], { minX: x, maxX: x, minZ: z, maxZ: z })) {
+      if (!NO_PLOT_AREA_KINDS.has(area.kind)) continue;
+      if (pointInPolygon(x, z, this.localFeature(area).points)) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Garden fences of detached houses: each house gets a plot bounded by its neighbours
+   * (halfway between the buildings) and by the street (a little behind the kerb). Street
+   * sides get a front fence with a driveway gate — wooden pickets or a steel bar panel on a
+   * low concrete plinth with posts — the other sides a chain-link fence. Fences open where
+   * driveways, paths, buildings or mapped barriers are in the way.
+   */
+  addPlotFences(rect) {
+    if (!this.roadNetwork || !this.mapBuildings?.length) return;
+    const footprints = this.mapBuildings
+      .filter((building) => building.points?.length >= 4)
+      .map((building) => ({ points: this.localFeature(building).points, building }));
+    const { houses, fences } = buildPlots(footprints, {
+      isPlotArea: (x, z) => this.isPlotArea(x, z),
+      roadsNear: (x, z, radius) => [...this.getNearbyDriveableRoadSegments(x, z)]
+        .filter((segment) => !(segment.type === "service" && segment.width <= 3.6) &&
+          distanceToSegmentSquared(x, z, { x: segment.a.x, z: segment.a.y }, { x: segment.b.x, z: segment.b.y }) < radius * radius)
+        .map((segment) => ({ a: { x: segment.a.x, z: segment.a.y }, b: { x: segment.b.x, z: segment.b.y }, width: segment.width })),
+    });
+    this.tilePlotHouses = houses;
+    if (!fences.length) return;
+
+    // Obstacles a fence opens for.
+    const cell = 16;
+    const footprintGrid = new Map();
+    for (const { points } of footprints) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const point of points) {
+        minX = Math.min(minX, point.x);
+        maxX = Math.max(maxX, point.x);
+        minZ = Math.min(minZ, point.z);
+        maxZ = Math.max(maxZ, point.z);
+      }
+      const entry = { points, minX: minX - 0.3, maxX: maxX + 0.3, minZ: minZ - 0.3, maxZ: maxZ + 0.3 };
+      for (let x = Math.floor(entry.minX / cell); x <= Math.floor(entry.maxX / cell); x++) {
+        for (let z = Math.floor(entry.minZ / cell); z <= Math.floor(entry.maxZ / cell); z++) {
+          const key = `${x}:${z}`;
+          if (!footprintGrid.has(key)) footprintGrid.set(key, []);
+          footprintGrid.get(key).push(entry);
+        }
+      }
+    }
+    const barrierSegments = [];
+    for (const barrier of this.featuresNear(this.mapBarriers ?? [], rect, 40)) {
+      const points = this.localFeature(barrier).points;
+      for (let index = 1; index < points.length; index++) barrierSegments.push([points[index - 1], points[index]]);
+    }
+    const blocked = (x, z) => {
+      if (this.roadNetwork.distance(x, z) < 0.6) return true;
+      for (const entry of footprintGrid.get(`${Math.floor(x / cell)}:${Math.floor(z / cell)}`) ?? []) {
+        if (x < entry.minX || x > entry.maxX || z < entry.minZ || z > entry.maxZ) continue;
+        if (pointInPolygon(x, z, entry.points)) return true;
+        for (let index = 0; index < entry.points.length; index++) {
+          if (distanceToSegmentSquared(x, z, entry.points[index], entry.points[(index + 1) % entry.points.length]) < 0.09) return true;
+        }
+      }
+      for (const segment of this.getNearbyWalkableWaySegments(x, z)) {
+        const radius = (segment.width ?? 1.8) / 2 + 0.3;
+        if (distanceToSegmentSquared(x, z, { x: segment.a.x, z: segment.a.y }, { x: segment.b.x, z: segment.b.y }) < radius * radius) return true;
+      }
+      for (const [a, b] of barrierSegments) {
+        if (distanceToSegmentSquared(x, z, a, b) < 0.49) return true;
+      }
+      return this.isInsideContextArea({ x, z }, NO_FENCE_AREA_KINDS);
+    };
+
+    const fronts = new Map();
+    const sides = [];
+    const step = 0.25;
+    for (const fence of fences) {
+      const inTile = clipSegmentToRect(fence.a, fence.b, rect);
+      if (!inTile) continue;
+      const length = Math.hypot(fence.b.x - fence.a.x, fence.b.z - fence.a.z);
+      const gate = fence.front ? gateInterval(fence, fence.house.points) : null;
+      // Free stretches along the whole fence (sampled from its start, the same in every tile).
+      const free = [];
+      let start = null;
+      const count = Math.max(1, Math.round(length / step));
+      for (let k = 0; k <= count; k++) {
+        const s = (length * k) / count;
+        const x = fence.a.x + ((fence.b.x - fence.a.x) * s) / length;
+        const z = fence.a.z + ((fence.b.z - fence.a.z) * s) / length;
+        const open = (gate && s > gate[0] && s < gate[1]) || blocked(x, z);
+        if (!open && start === null) start = s;
+        if ((open || k === count) && start !== null) {
+          free.push([start, open ? (length * (k - 1)) / count : s]);
+          start = null;
+        }
+      }
+      const style = deterministicUnit(Math.round(fence.house.points?.[0]?.x ?? 0) * 7.13 + Math.round(fence.house.points?.[0]?.z ?? 0) * 3.71);
+      for (const [from, to] of free) {
+        const s0 = Math.max(from, inTile[0] * length);
+        const s1 = Math.min(to, inTile[1] * length);
+        if (s1 - s0 < 0.5) continue;
+        const at = (s) => new THREE.Vector2(
+          fence.a.x + ((fence.b.x - fence.a.x) * s) / length,
+          fence.a.z + ((fence.b.z - fence.a.z) * s) / length
+        );
+        const points = [at(s0), at(s1)];
+        if (!fence.front) {
+          sides.push({ points, height: 1.5 });
+          continue;
+        }
+        const picket = style < 0.55;
+        const color = picket
+          ? PICKET_COLORS[Math.floor(style * 97) % PICKET_COLORS.length]
+          : PANEL_COLORS[Math.floor(style * 89) % PANEL_COLORS.length];
+        const postColor = FENCE_POST_COLORS[Math.floor(style * 53) % FENCE_POST_COLORS.length];
+        const key = `${picket ? "fencePicket" : "fencePanel"}|${color}`;
+        if (!fronts.has(key)) fronts.set(key, { texture: picket ? "fencePicket" : "fencePanel", color, pieces: [] });
+        fronts.get(key).pieces.push({ points, postColor, s0, s1, start: s0 });
+      }
+    }
+    this.addFences(sides);
+    this.addFrontFences([...fronts.values()]);
+  }
+
+  /**
+   * What makes a plot a garden: a paved driveway from the gate to beside the house, and behind
+   * the house (sometimes) vegetable beds, a clothesline and a few small fruit trees. Built for
+   * houses whose centre lies in the tile; everything is seeded by the house position.
+   */
+  addGardens() {
+    const driveways = [];
+    const soil = [];
+    const plants = [];
+    const lines = [];
+    for (const house of this.tilePlotHouses ?? []) {
+      if (!house.plot || !this.isInTile(house.cx, house.cz)) continue;
+      const plot = house.plot;
+      const seed = Math.round(house.cx * 10) * 0.713 + Math.round(house.cz * 10) * 0.371;
+      const random = (k) => deterministicUnit(seed + k * 17.31);
+      const centre = { x: house.cx, z: house.cz };
+      const insidePlot = (x, z, margin) => pointInPolygon(x, z, plot) && distanceToRing(x, z, plot) >= margin;
+      const clearOfHouse = (x, z, margin) => !pointInPolygon(x, z, house.points) && distanceToRing(x, z, house.points) >= margin;
+      // The street side: the longest plot edge cut by a road.
+      let front = null;
+      plot.forEach((a, index) => {
+        const b = plot[(index + 1) % plot.length];
+        const length = Math.hypot(b.x - a.x, b.z - a.z);
+        if (a.tag === "road" && length > 4 && (!front || length > front.length)) front = { a, b, length };
+      });
+      if (!front) continue;
+      const t = normalize2(front.b.x - front.a.x, front.b.z - front.a.z);
+      let n = { x: -t.z, z: t.x };
+      if ((centre.x - front.a.x) * n.x + (centre.z - front.a.z) * n.z < 0) n = { x: -n.x, z: -n.z };
+      const blocked = [];
+
+      // Driveway: from the gate, 3 m wide, up to level with the middle of the house.
+      const gateSpan = gateInterval(front, house.points);
+      if (!gateSpan) continue;
+      const [g0, g1] = gateSpan;
+      const gate = (g0 + g1) / 2;
+      const g = { x: front.a.x + t.x * gate, z: front.a.z + t.z * gate };
+      const reach = Math.min(20, Math.max(3, (centre.x - g.x) * n.x + (centre.z - g.z) * n.z));
+      const half = 1.4;
+      const corner = (s, d) => ({ x: g.x + t.x * s + n.x * d, z: g.z + t.z * s + n.z * d });
+      driveways.push([corner(-half, -0.3), corner(half, -0.3), corner(half, reach), corner(-half, reach)]);
+      for (let d = 0; d <= reach; d += 2) blocked.push({ x: g.x + n.x * d, z: g.z + n.z * d, r: 2 });
+
+      // Behind the house.
+      const depth = Math.max(...house.points.map((p) => (p.x - centre.x) * -n.x + (p.z - centre.z) * -n.z));
+      const behind = (d, s) => ({ x: centre.x - n.x * (depth + d) + t.x * s, z: centre.z - n.z * (depth + d) + t.z * s });
+      let backUsed = 2;
+      if (random(1) < 0.55) {
+        const count = 2 + Math.floor(random(2) * 3);
+        const offset = (random(3) - 0.5) * 6;
+        let placed = 0;
+        for (let k = 0; k < count; k++) {
+          const s = offset + (k - (count - 1) / 2) * 1.9;
+          const corners = [[-0.6, 0], [0.6, 0], [0.6, 3.6], [-0.6, 3.6]].map(([ds, dd]) => behind(backUsed + dd, s + ds));
+          if (!corners.every((p) => insidePlot(p.x, p.z, 0.6) && clearOfHouse(p.x, p.z, 1))) continue;
+          soil.push(corners);
+          placed++;
+          for (let row = 0; row < 2; row++) {
+            for (let along = 0; along < 6; along++) {
+              const p = behind(backUsed + 0.35 + along * 0.58, s + (row - 0.5) * 0.55);
+              plants.push({ x: p.x, z: p.z, scale: 0.7 + random(10 + k * 13 + row * 7 + along) * 0.6, kind: k % 3 });
+            }
+          }
+          const mid = behind(backUsed + 1.8, s);
+          blocked.push({ x: mid.x, z: mid.z, r: 2.2 });
+        }
+        if (placed) backUsed += 5;
+      }
+      if (random(4) < 0.4) {
+        const s = (random(5) - 0.5) * 4;
+        const a = behind(backUsed + 0.5, s - 2.2);
+        const b = behind(backUsed + 0.5, s + 2.2);
+        if (insidePlot(a.x, a.z, 0.8) && insidePlot(b.x, b.z, 0.8) && clearOfHouse(a.x, a.z, 1.5) && clearOfHouse(b.x, b.z, 1.5)) {
+          lines.push({ a, b, n });
+          blocked.push({ x: (a.x + b.x) / 2, z: (a.z + b.z) / 2, r: 3 });
+        }
+      }
+
+      // Fruit trees (apple, plum, cherry): small crowns, a little apart from everything.
+      const wanted = 1 + Math.floor(random(6) * 3);
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const p of plot) {
+        minX = Math.min(minX, p.x);
+        maxX = Math.max(maxX, p.x);
+        minZ = Math.min(minZ, p.z);
+        maxZ = Math.max(maxZ, p.z);
+      }
+      for (let attempt = 0, planted = 0; attempt < 24 && planted < wanted; attempt++) {
+        const x = minX + random(20 + attempt * 2) * (maxX - minX);
+        const z = minZ + random(21 + attempt * 2) * (maxZ - minZ);
+        if (!insidePlot(x, z, 1.6) || !clearOfHouse(x, z, 3.5)) continue;
+        if (blocked.some((item) => Math.hypot(item.x - x, item.z - z) < item.r + 1.5)) continue;
+        this.pendingGardenTrees.push({ x, z, scale: 0.42 + random(40 + attempt) * 0.2, leafType: "broadleaved", species: "fruit", seed: seed + attempt });
+        blocked.push({ x, z, r: 3 });
+        planted++;
+      }
+    }
+    this.addGardenDetails(driveways, soil, plants, lines);
+  }
+
+  addGardenDetails(driveways, soil, plants, lines) {
+    if (driveways.length) {
+      const positions = [];
+      const uvs = [];
+      for (const quad of driveways) {
+        for (const index of [0, 2, 1, 0, 3, 2]) {
+          positions.push(quad[index].x, 0.05, quad[index].z);
+          uvs.push(quad[index].x / 3, quad[index].z / 3);
+        }
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+      geometry.setAttribute("normal", new THREE.Float32BufferAttribute(new Float32Array(positions.length).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
+      geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+      const material = new THREE.MeshStandardMaterial({ color: 0xc9c2b4, ...this.textureSet("paving"), roughness: 1, side: THREE.DoubleSide });
+      material.userData.shader = "wet";
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.receiveShadow = true;
+      makeGroundLayer(mesh, GROUND_ORDER.sport + 1);
+      mesh.name = "driveways";
+      this.scene.add(mesh);
+    }
+    if (soil.length) {
+      // Raised beds: dark soil, 12 cm high, with a timber edge colour on the sides.
+      const parts = soil.map((corners) => {
+        const shape = new THREE.Shape(corners.map((p) => new THREE.Vector2(p.x, p.z)));
+        const geometry = new THREE.ExtrudeGeometry(shape, { depth: 0.12, bevelEnabled: false });
+        geometry.rotateX(Math.PI / 2);
+        geometry.translate(0, 0.12, 0);
+        const colors = new Float32Array(geometry.attributes.position.count * 3);
+        const normals = geometry.attributes.normal;
+        for (let i = 0; i < normals.count; i++) {
+          const top = Math.abs(normals.getY(i)) > 0.5;
+          colors.set(top ? [0.24, 0.17, 0.11] : [0.42, 0.3, 0.19], i * 3);
+        }
+        geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+        geometry.deleteAttribute("uv");
+        return geometry;
+      });
+      const mesh = new THREE.Mesh(mergeGeometries(parts, false), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide }));
+      mesh.receiveShadow = true;
+      mesh.name = "gardenBeds";
+      this.scene.add(mesh);
+    }
+    if (plants.length) {
+      // Lettuce, cabbage and leek-ish greens: low lumps in three shades.
+      const geometry = new THREE.IcosahedronGeometry(0.16, 0).scale(1, 0.7, 1).translate(0, 0.16, 0);
+      const mesh = new THREE.InstancedMesh(geometry, new THREE.MeshStandardMaterial({ roughness: 0.8, flatShading: true }), plants.length);
+      const shades = [0x5d8a3a, 0x7fa65a, 0x47703a].map((hex) => new THREE.Color(hex));
+      const dummy = new THREE.Object3D();
+      plants.forEach((plant, index) => {
+        dummy.position.set(plant.x, 0, plant.z);
+        dummy.rotation.set(0, plant.scale * 9, 0);
+        dummy.scale.setScalar(plant.scale);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(index, dummy.matrix);
+        mesh.setColorAt(index, shades[plant.kind]);
+      });
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      mesh.material.userData.shader = "crownWind";
+      mesh.name = "gardenPlants";
+      this.scene.add(mesh);
+    }
+    if (lines.length) {
+      // Rotary-free washing line: two T-posts with three wires between them.
+      const parts = [];
+      for (const { a, b, n } of lines) {
+        const angle = Math.atan2(b.x - a.x, b.z - a.z);
+        const length = Math.hypot(b.x - a.x, b.z - a.z);
+        for (const p of [a, b]) {
+          parts.push(new THREE.CylinderGeometry(0.035, 0.035, 1.9, 6).translate(0, 0.95, 0).translate(p.x, 0, p.z));
+          parts.push(new THREE.BoxGeometry(1.1, 0.05, 0.05).rotateY(angle).translate(p.x, 1.85, p.z));
+        }
+        for (const offset of [-0.45, 0, 0.45]) {
+          const wire = new THREE.BoxGeometry(0.012, 0.012, length).rotateY(angle);
+          wire.translate((a.x + b.x) / 2 + n.x * offset, 1.84, (a.z + b.z) / 2 + n.z * offset);
+          parts.push(wire);
+        }
+      }
+      for (const part of parts) part.deleteAttribute("uv");
+      const mesh = new THREE.Mesh(mergeGeometries(parts.map((part) => part.toNonIndexed()), false),
+        new THREE.MeshStandardMaterial({ color: 0x9aa0a2, roughness: 0.5, metalness: 0.5 }));
+      mesh.castShadow = true;
+      mesh.name = "clotheslines";
+      this.scene.add(mesh);
+    }
+  }
+
+  /** Front garden fences: concrete plinth, posts every ~2.5 m and a textured infill. */
+  addFrontFences(groups) {
+    const plinths = [];
+    const posts = new Map();
+    const plinthHeight = 0.3;
+    const infillHeight = 1.05;
+    for (const group of groups) {
+      const panels = [];
+      for (const { points, postColor } of group.pieces) {
+        const plinth = this.makeRoadStrip(points, 0.2, plinthHeight, plinthHeight, 0);
+        if (plinth) plinths.push(plinth);
+        const panel = this.makeFenceGeometry(points, infillHeight, { base: plinthHeight, normalizedV: true });
+        if (panel) panels.push(panel);
+        const [a, b] = points;
+        const length = a.distanceTo(b);
+        const count = Math.max(1, Math.round(length / 2.5));
+        if (!posts.has(postColor)) posts.set(postColor, []);
+        for (let k = 0; k <= count; k++) {
+          const t = k / count;
+          posts.get(postColor).push({ x: a.x + (b.x - a.x) * t, z: a.y + (b.y - a.y) * t, angle: Math.atan2(b.x - a.x, b.y - a.y) });
+        }
+      }
+      if (!panels.length) continue;
+      const geometry = mergeGeometries(panels, false);
+      for (const panel of panels) panel.dispose();
+      const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+        color: group.color,
+        map: this.textures[group.texture],
+        alphaTest: 0.5,
+        side: THREE.DoubleSide,
+        roughness: group.texture === "fencePanel" ? 0.5 : 0.85,
+        metalness: group.texture === "fencePanel" ? 0.4 : 0,
+      }));
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.scene.add(mesh);
+    }
+    if (plinths.length) {
+      const geometry = mergeGeometries(plinths, false);
+      for (const plinth of plinths) plinth.dispose();
+      const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: 0x9c988f, roughness: 0.9, side: THREE.DoubleSide }));
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.scene.add(mesh);
+    }
+    const postGeometry = new THREE.BoxGeometry(0.26, plinthHeight + infillHeight + 0.1, 0.26).translate(0, (plinthHeight + infillHeight + 0.1) / 2, 0);
+    for (const [color, list] of posts) {
+      const mesh = new THREE.InstancedMesh(postGeometry, new THREE.MeshStandardMaterial({ color, roughness: 0.85 }), list.length);
+      const dummy = new THREE.Object3D();
+      list.forEach(({ x, z, angle }, index) => {
+        dummy.position.set(x, 0, z);
+        dummy.rotation.set(0, angle, 0);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(index, dummy.matrix);
+      });
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.computeBoundingSphere();
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      this.scene.add(mesh);
+    }
   }
 
   /** `barrier=hedge`: rows of overlapping instanced bushes that sway with the wind. */
@@ -3988,6 +5447,7 @@ export class GameWorld {
       const towerHeight = church.height + Math.max(8, church.height * 0.7);
       const spireHeight = size * (1.8 + deterministicUnit(seed + 5) * 0.8);
       const rotation = Math.atan2(-axisZ, axisX);
+      const base = this.buildingBase(footprint);
       const pieces = [];
       const piece = (geometry, color) => {
         colorizeGeometry(geometry, color);
@@ -4012,7 +5472,7 @@ export class GameWorld {
       }
       for (const geometry of pieces) {
         geometry.deleteAttribute("uv");
-        geometry.rotateY(rotation).translate(towerX, 0, towerZ);
+        geometry.rotateY(rotation).translate(towerX, base, towerZ);
         geometries.push(geometry.index ? geometry.toNonIndexed() : geometry);
       }
       const collider = tower.toNonIndexed();
@@ -4312,6 +5772,7 @@ export class GameWorld {
         footprint.pop();
       }
       if (footprint.length < 4) continue;
+      const castleBase = this.buildingBase(footprint);
       const winding = Math.sign(signedFootprintArea(footprint)) || 1;
       const center = pointsCenter(footprint);
       const corners = footprint
@@ -4344,7 +5805,7 @@ export class GameWorld {
         for (const [geometry, color] of pieces) {
           geometry.deleteAttribute("uv");
           colorizeGeometry(geometry, color);
-          geometry.translate(point.x, 0, point.z);
+          geometry.translate(point.x, castleBase, point.z);
           parts.push(geometry.index ? geometry.toNonIndexed() : geometry);
         }
         const collider = pieces[0][0].index ? pieces[0][0].toNonIndexed() : pieces[0][0];
@@ -4364,7 +5825,7 @@ export class GameWorld {
   }
 
   /** Chain-link fence panel: vertical quads with UVs in metres (u along, v up). */
-  makeFenceGeometry(points, height) {
+  makeFenceGeometry(points, height, { base = 0, normalizedV = false } = {}) {
     const positions = [];
     const uvs = [];
     let distance = 0;
@@ -4373,9 +5834,11 @@ export class GameWorld {
       const b = points[index];
       const length = a.distanceTo(b);
       if (length < 0.05) continue;
+      const top = base + height;
+      const v = normalizedV ? 1 : height;
       const quad = [
-        [a.x, 0, a.y, distance, 0], [b.x, 0, b.y, distance + length, 0], [b.x, height, b.y, distance + length, height],
-        [a.x, 0, a.y, distance, 0], [b.x, height, b.y, distance + length, height], [a.x, height, a.y, distance, height],
+        [a.x, base, a.y, distance, 0], [b.x, base, b.y, distance + length, 0], [b.x, top, b.y, distance + length, v],
+        [a.x, base, a.y, distance, 0], [b.x, top, b.y, distance + length, v], [a.x, top, a.y, distance, v],
       ];
       for (const [x, y, z, u, v] of quad) {
         positions.push(x, y, z);

@@ -15,7 +15,7 @@ import { applyMaterialShader } from "./materialShaders.js";
 const MATERIAL_KEYS = [
   "color", "emissive", "emissiveIntensity", "roughness", "metalness", "opacity", "transparent",
   "side", "vertexColors", "flatShading", "polygonOffset", "polygonOffsetFactor", "polygonOffsetUnits",
-  "depthWrite", "depthTest", "alphaTest", "linewidth", "fog", "toneMapped", "wireframe", "blending",
+  "depthWrite", "depthTest", "colorWrite", "alphaTest", "linewidth", "fog", "toneMapped", "wireframe", "blending",
   "envMapIntensity", "shininess", "specular",
   "clearcoat", "clearcoatRoughness", "ior", "reflectivity", "sheen", "transmission", "thickness",
 ];
@@ -120,6 +120,7 @@ export function serializeScene(root) {
       castShadow: object.castShadow,
       receiveShadow: object.receiveShadow,
       renderOrder: object.renderOrder,
+      name: object.name,
       frustumCulled: object.frustumCulled,
       treeBatch: object.userData.treeBatch ?? null,
       detail: object.userData.detail ?? false,
@@ -238,6 +239,7 @@ export function createSceneDeserializer({ textures, resolveShared }) {
       object.castShadow = entry.castShadow;
       object.receiveShadow = entry.receiveShadow;
       object.renderOrder = entry.renderOrder;
+      object.name = entry.name ?? "";
       if (entry.frustumCulled === false) object.frustumCulled = false;
       if (entry.treeBatch) object.userData.treeBatch = entry.treeBatch;
       if (entry.detail) {

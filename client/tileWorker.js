@@ -41,6 +41,7 @@ async function init(message) {
   setModelKtx2Loader(ktx2Loader);
   world = new GameWorld(new THREE.Group(), null, message.gameConfig ?? {});
   world.initBase(await fetchJson(baseUrl));
+  await world.loadTerrain(baseUrl);
   world.useTextureTokens();
   self.postMessage({ type: "ready" });
 }
@@ -54,12 +55,22 @@ async function build({ id, x, z, file }) {
     addTrimesh(positions, indices, options) {
       colliders.push({ positions, indices, ...options });
     },
+    addHeightfield(field) {
+      colliders.push({ kind: "heightfield", ...field });
+    },
   };
   world.treeBatches = null;
   await world.buildTile(tile, x, z);
 
   const { payload, transfer } = serializeScene(world.scene);
-  for (const collider of colliders) transfer.push(collider.positions.buffer, collider.indices.buffer);
+  for (const collider of colliders) {
+    if (collider.kind === "heightfield") {
+      transfer.push(collider.heights.buffer);
+      continue;
+    }
+    // Building, plinth and bridge colliders are built at their final heights.
+    transfer.push(collider.positions.buffer, collider.indices.buffer);
+  }
   // Building outlines for the minimap, in local coordinates.
   const footprints = (tile.buildings ?? [])
     .filter((building) => building.points.length >= 4)

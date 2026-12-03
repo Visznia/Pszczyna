@@ -46,7 +46,11 @@ wyświetla się z dotychczasowym stylem proceduralnym.
 Panel „Ustawienia” pozwala wybrać jakość (rozdzielczość renderowania, zagęszczenie
 drzew i trawy, jakość cieni, AO i bloom), włączyć/wyłączyć cienie, zmienić zasięg
 renderowania, porę dnia (suwak i opcjonalny upływ czasu — doba trwa ok. 24 minuty)
-oraz pogodę (bezchmurnie, pochmurno, deszcz, mgła). Wybory są zapamiętywane w przeglądarce.
+oraz pogodę (bezchmurnie, pochmurno, deszcz, mgła) i porę roku (wiosna, lato, jesień, zima
+albo „według daty”). Pora roku zmienia kolor trawy, liści (dęby żółkną i brązowieją jesienią,
+sosny zostają zielone), uprawy na polach i kwitnienie łąk; zimą śnieg pokrywa trawniki,
+pola, dachy i korony drzew, a na jezdniach zostaje tylko trochę błota pośniegowego.
+Wybory są zapamiętywane w przeglądarce.
 Presety w `graphics.qualityPresets` przyjmują dodatkowo `ao`, `aoSamples`, `bloom` i
 `grassDensity`; `graphics.startHour` ustawia porę dnia na start, a `graphics.morningMist`
 wyłącza poranną mgłę.
@@ -146,6 +150,82 @@ Wykorzystywane dodatkowo znaczniki OSM:
 - `barrier=*` (żywopłoty, płoty, mury) — rysowane jako pionowe ściany o typowej lub
   oznaczonej (`height`) wysokości; tory mają podsypkę i dwie szyny.
 
+Detale generowane (`client/roadsideDetails.js`):
+
+- **Bariery energochłonne** — stalowe bariery z profilem W na słupkach co 2 m stoją w pasie
+  dzielącym dróg dwujezdniowych (dwie jednokierunkowe jezdnie drogi głównej w przeciwnych
+  kierunkach, przynajmniej jedna z dwoma pasami). Pas dzielący jest wyznaczany z pola jezdni
+  (od krawędzi jednej jezdni do drugiej); bariera biegnie jego środkiem, gdy ma co najmniej
+  1,2 m szerokości, kończy się przed skrzyżowaniami i przejazdami, a na ostatnich 4 m schodzi
+  do ziemi. Tak samo rysowane są bariery z OSM (`barrier=guard_rail`).
+- **Ogrodzenia działek** — wolnostojące domy (35–400 m², poza terenami usługowymi,
+  przemysłowymi, parkami itp.; budynki stykające się z sąsiednimi pomijamy) dostają działkę:
+  prostokąt wokół domu poszerzony o 7 m, przycięty w połowie odległości do sąsiednich domów
+  oraz 2 m za krawędzią jezdni od ulicy (lub w linii fasady, gdy dom stoi przy ulicy).
+  Od ulicy stoi płot ze sztachet albo panel stalowy na betonowej podmurówce ze słupkami
+  i z bramą wjazdową obok domu, z pozostałych stron siatka. Wspólna granica dwóch działek
+  ma jeden płot. Ogrodzenie przerywa się na wjazdach, ścieżkach, budynkach, istniejących
+  barierach z OSM i w parkach.
+- **Ogrody** — od bramy do boku domu prowadzi wjazd z kostki; za domem bywają grządki
+  warzywne, suszarka na pranie i 1–3 niewielkie drzewa owocowe.
+- **Pola** — każde pole (`landuse=farmland`) dostaje stałą uprawę: zboże, rzepak, kukurydzę,
+  okopowe/zaorane pole albo łąkę kośną. Shader `field` rysuje rzędy wzdłuż najdłuższego boku
+  pola, ścieżki technologiczne co 18 m i plamy; kolory zmieniają się z porą roku. Wzdłuż
+  granic pól biegną 2,2 m miedze z dziką trawą, na których co jakiś czas rośnie samotne drzewo.
+- **Trawa** — `grassAt` określa, jak dzika jest trawa: trawniki w mieście i parki są koszone,
+  duże łąki, miedze, pobocza dróg wiejskich i polany w lasach mają wysoką trawę z polnymi
+  kwiatami (maki, rumianki, chabry, jaskry, koniczyna), kwitnącymi wiosną i latem.
+- **Pobocza dróg wiejskich** — wzdłuż krawędzi bez krawężnika, wśród pól, łąk i lasów, biegnie
+  wykopany rów (0,9 m koszonego pobocza, skarpy, 0,9 m płaskiego dna 0,5 m pod terenem); jego
+  końce łagodnie wychodzą do poziomu terenu, a przy skrzyżowaniach i wjazdach rów kończy się
+  betonowym przepustem. Rów jest prawdziwą geometrią z testem głębokości; pas tylko-głębokości
+  (`ditchMask`) po obu stronach sprawia, że bliższa skarpa zasłania dno, choć malowane warstwy
+  terenu same głębokości nie zapisują. Drogi
+  wojewódzkie, powiatowe i gminne poza zabudową mają co 50 m słupki prowadzące U-1a
+  (z czerwonym odblaskiem po prawej, białymi po lewej stronie).
+- **Lasy i stawy** — na skraju lasu rosną niższe, młodsze drzewa, a w głębi większych lasów
+  zdarzają się trawiaste polany; stawy i zbiorniki mają błotnisty brzeg.
+
+### Rzeźba terenu
+
+Wysokości pochodzą z Numerycznego Modelu Terenu GUGiK (NMT z lotniczego skanowania
+laserowego: grunt bez drzew i budynków), pobranego przez usługę WCS geoportalu:
+
+```powershell
+npm run fetch-terrain
+```
+
+Skrypt (`scripts/fetch-terrain.mjs`) pobiera obszar mapy z marginesem w kawałkach 6 × 6 km
+z rozdzielczością 10 m w układzie EPSG:2180 (pamięć podręczna w `.terrain-cache/`, ok. 32 MB),
+skleja je i przepróbkowuje do siatki 10 m w lokalnym układzie gry. Wynik to
+`public/world-data/terrain.json` (opis siatki) i `terrain.bin` (Int16, centymetry względem
+wysokości terenu w punkcie początkowym mapy, ok. 16 MB). Dane GUGiK są udostępniane bezpłatnie
+(art. 40a ustawy Prawo geodezyjne i kartograficzne). Bez tych plików świat jest płaski.
+Nic nie jest dodawane sztucznie — wzniesienia poza danymi NMT (np. Beskidy) nie istnieją.
+
+- Każdy kafelek ma własną siatkę terenu co 8 m i kolizję typu heightfield w Rapierze; poza
+  kafelkami leży zgrubna siatka co 64 m.
+- Po zbudowaniu kafelka jego obiekty są „nakładane” na teren (`drapeTile`): płaskie warstwy
+  (obszary, woda, jezdnie, oznakowanie) i niska geometria są dzielone na krótkie odcinki
+  i przesuwane wierzchołek po wierzchołku, a drzewa i drobne obiekty — o wysokość terenu
+  w swoim położeniu. Zagospodarowanie terenu, woda, roślinność i działki leżą zawsze na
+  gruncie; jezdnia wchodzi na pomost tylko na samym moście, a nie tam, gdzie przechodzi
+  pod nim.
+- Budynki stoją poziomo: podłoga na wysokości najwyższego narożnika, a od strony spadku
+  widać cokół sięgający do gruntu (również w kolizjach).
+- Malowane warstwy gruntu nie zapisują głębokości, ale testują ją względem kopii terenu
+  obniżonej o 0,8 m, rysowanej najpierw (`terrainDepthMesh`) — wzniesienie zasłania więc
+  to, co leży za nim.
+- Mosty (`bridge=*` w OSM) nie leżą na NMT, który w dolinie schodzi do rzeki: pomost biegnie
+  prosto między wysokościami terenu na obu końcach (`client/terrain.js`). Most to konstrukcja
+  (`addBridges`): płyta 0,75 m pod pomostem widoczna tam, gdzie grunt opada, gzyms wzdłuż
+  krawędzi ze stalową balustradą (mosty drogowe i kładki) albo dźwigary blachownicowe (mosty
+  kolejowe), przyczółki w miejscu, gdzie zaczyna się prześwit, oraz kolizja pomostu
+  i balustrad. NMT 10 m wygładza koryta rzek, więc prześwit pod mostami wynosi zwykle
+  0,5–1,6 m.
+- Samochód dostaje pochylenie od nachylenia terenu, a kamera trzyma się co najmniej 0,8 m
+  nad gruntem.
+
 Eksport obejmuje drogi wraz z nawierzchnią, budynki z typem i wysokością, obszary
 użytkowania terenu, wodę, kolej, bariery, drzewa i oznaczone punkty POI. Drzewa są
 oznaczone w OSM oraz rozmieszczane deterministycznie w lasach i parkach; drzewa z
@@ -158,15 +238,23 @@ elewacji, dachu, domyślnej wysokości i okien; każdy rozpoznany typ ma własne
 subtelne warianty kolorów i proporcji. Przetwarzanie jest lokalne: bez zapytań
 sieciowych i bez korzystania z publicznego Overpass API.
 Chodniki OSM przy ulicach są podniesione ponad teren i mają krawędzie 3D;
-okna, ramy i parapety rysuje shader fasady (patrz „Grafika”). Oznaczone drzewa oraz
-część roślinności w parkach i lasach używają modeli dębu i sosny
-(`models/trees/oak.glb`, `models/trees/pine.glb`);
-pozostałe drzewa zachowują lekkie sylwetki, a powtarzalne modele są instancjonowane.
-Krawężniki są generowane wzdłuż krawędzi dróg. Chodniki są odsuwane od jezdni, a
-fragmenty chodników i krawężników wchodzące w obrys przejezdnej drogi są odcinane
-na podstawie przestrzennego indeksu segmentów dróg. W parkach, terenach zielonych
-i parkingach chodniki pozostają płaskie, a krawężniki nie są rysowane wewnątrz
-tych obszarów; w tych miejscach ścieżki są nieco szersze, jaśniejsze i renderowane
+okna, ramy i parapety rysuje shader fasady (patrz „Grafika”). Wszystkie drzewa — oznaczone
+w OSM i generowane w lasach, parkach, sadach i wzdłuż ulic — używają modeli dębu i sosny
+(`models/trees/oak.glb`, `models/trees/pine.glb`), instancjonowanych i z daleka zastępowanych
+kartami impostor.
+Jezdnie (`client/roadNetwork.js`) to jedno pole odległości całej sieci dróg: każda droga
+to łańcuch kapsuł o szerokości płynnie wyrównywanej do drogi, w którą przechodzi, a w każdym
+węźle, gdzie krawędzie dwóch jezdni schodzą się pod kątem (wloty skrzyżowań, łączenia dróg,
+ostre zakręty), dochodzi kołowy łuk krawężnika o promieniu zależnym od klasy dróg (9 m dla
+głównych, 7 m dla powiatowych, 5 m dla osiedlowych, 3 m dla dojazdowych). Nawierzchnia
+i krawężniki są wycinane z tego samego konturu (marching squares na wspólnej siatce 0,5 m),
+więc zawsze się pokrywają: skrzyżowania dowolnego kształtu, zespoły bliskich węzłów (jezdnie
+rozdzielone z wysepkami), zmiany szerokości i granice kafelków nie wymagają przypadków
+szczególnych. Tam, gdzie jezdnie się nakładają, widać nawierzchnię drogi wyższej klasy.
+Chodniki są odsuwane od jezdni, a ich fragmenty wchodzące w obrys jezdni są odcinane według
+tego samego pola. Na drogach gruntowych i szutrowych krawężników nie ma. W parkach,
+terenach zielonych i parkingach chodniki pozostają płaskie, a krawężniki nie są rysowane
+wzdłuż tych obszarów; w tych miejscach ścieżki są nieco szersze, jaśniejsze i renderowane
 nad powierzchnią terenu, by były czytelne z większej odległości.
 Ławki i wiaty przystankowe korzystają z modeli GLB w `models/props/`; kosze są
 generowane z OSM `amenity=waste_basket`. Orientacja ławek, wiat i ramion lamp

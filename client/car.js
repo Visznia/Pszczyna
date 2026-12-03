@@ -27,10 +27,12 @@ function createContactShadowTexture() {
 const vehicleModelUrl = new URL("../models/vehicles/yellow-cab.glb", import.meta.url).href;
 
 export class Car {
-  constructor(scene, physics, spawn, config = {}) {
+  /** `groundHeight(x, z)` is the height of the road or ground (terrain), 0 on a flat map. */
+  constructor(scene, physics, spawn, config = {}, groundHeight = () => 0) {
     this.scene = scene;
     this.physics = physics;
     this.config = config;
+    this.groundHeight = groundHeight;
     this.keys = new Set();
     this.steeringAngle = 0;
     /**
@@ -49,7 +51,7 @@ export class Car {
       speedLimit: 0,
       bodyMotion: 1,
     };
-    this.resetPosition = new THREE.Vector3(spawn.x, 1, spawn.z);
+    this.resetPosition = new THREE.Vector3(spawn.x, groundHeight(spawn.x, spawn.z) + 1, spawn.z);
     this.resetHeading = spawn.heading ?? 0;
     this.position = new THREE.Vector3();
     this.object = new THREE.Group();
@@ -203,7 +205,7 @@ export class Car {
     this.brake = 0;
     this.bodyRoll = 0;
     this.bodyPitch = 0;
-    this.body.setTranslation({ x: this.resetPosition.x, y: 1, z: this.resetPosition.z }, true);
+    this.body.setTranslation({ x: this.resetPosition.x, y: this.groundHeight(this.resetPosition.x, this.resetPosition.z) + 1, z: this.resetPosition.z }, true);
     this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
     this.body.setRotation(
@@ -219,7 +221,7 @@ export class Car {
     if (![spawn.x, spawn.z, spawn.heading].every(Number.isFinite)) {
       throw new Error("Nieprawidłowy punkt startowy pojazdu");
     }
-    this.resetPosition.set(spawn.x, 1, spawn.z);
+    this.resetPosition.set(spawn.x, this.groundHeight(spawn.x, spawn.z) + 1, spawn.z);
     this.resetHeading = spawn.heading;
     this.reset();
   }
@@ -426,7 +428,7 @@ export class Car {
   sync(alpha = 1) {
     const position = this.body.translation();
     const rotation = this.body.rotation();
-    if (position.y < -20) {
+    if (position.y < this.groundHeight(position.x, position.z) - 20) {
       this.reset();
       return;
     }
@@ -438,7 +440,20 @@ export class Car {
     this.position.lerpVectors(this.previousPosition, this.currentPosition, alpha);
     this.object.quaternion.slerpQuaternions(this.previousRotation, this.currentRotation, alpha);
     this.object.position.set(this.position.x, this.position.y - 0.55, this.position.z);
-    this.tilt?.rotation.set(this.bodyPitch ?? 0, 0, this.bodyRoll ?? 0);
+    // The physics body stays level; the visible car leans with the slope under its wheels.
+    const q = this.object.quaternion;
+    const fx = -2 * (q.x * q.z + q.w * q.y);
+    const fz = -(1 - 2 * (q.x * q.x + q.y * q.y));
+    const length = Math.hypot(fx, fz) || 1;
+    const dx = fx / length;
+    const dz = fz / length;
+    const { x, z } = this.position;
+    const ground = this.groundHeight;
+    const slopePitch = Math.atan2(ground(x + dx * 1.4, z + dz * 1.4) - ground(x - dx * 1.4, z - dz * 1.4), 2.8);
+    const slopeRoll = Math.atan2(ground(x - dz * 0.8, z + dx * 0.8) - ground(x + dz * 0.8, z - dx * 0.8), 1.6);
+    this.slopePitch = THREE.MathUtils.lerp(this.slopePitch ?? slopePitch, slopePitch, 0.3);
+    this.slopeRoll = THREE.MathUtils.lerp(this.slopeRoll ?? slopeRoll, slopeRoll, 0.3);
+    this.tilt?.rotation.set((this.bodyPitch ?? 0) + this.slopePitch, 0, (this.bodyRoll ?? 0) + this.slopeRoll);
   }
 
   getTelemetry() {

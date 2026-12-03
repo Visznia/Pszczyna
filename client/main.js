@@ -47,9 +47,15 @@ await RAPIER.init();
 const worldPhysics = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
 // World geometry reaches physics through this sink, so the same code can record colliders in the tile worker.
 const physicsSink = {
-  addGround(size) {
+  addGround(size, y = 0) {
     return worldPhysics.createCollider(RAPIER.ColliderDesc.cuboid(size / 2, 0.05, size / 2)
-      .setTranslation(0, -0.05, 0)
+      .setTranslation(0, y - 0.05, 0)
+      .setFriction(0));
+  },
+  /** Terrain of one tile (see GameWorld.addTileGround); frictionless like the flat ground. */
+  addHeightfield({ nrows, ncols, heights, scale, translation }) {
+    return worldPhysics.createCollider(RAPIER.ColliderDesc.heightfield(nrows, ncols, heights, scale)
+      .setTranslation(translation.x, translation.y, translation.z)
       .setFriction(0));
   },
   addTrimesh(positions, indices, { friction = 0.5, restitution = 0 } = {}) {
@@ -91,12 +97,13 @@ const startupProgress = setInterval(() => {
   setLoadingText(`Budowanie okolicy… ${loaded}/${wanted}`);
 }, 150);
 
-const car = new Car(scene, worldPhysics, spawn, gameConfig.car);
+const car = new Car(scene, worldPhysics, spawn, gameConfig.car, (x, z) => gameWorld.surfaceHeight(x, z));
 await Promise.all([car.modelReady, startupTiles]);
 clearInterval(startupProgress);
 console.info(`Start: ${Math.round(performance.now())} ms, kafelki: ${tileStreamer.stats().loaded}`);
 loadingElement?.classList.add("hidden");
 const cameraController = new FollowCamera(renderer.domElement, car.object, gameConfig.camera);
+cameraController.groundHeight = (x, z) => gameWorld.heightAt(x, z);
 // Handy from DevTools: pszczyna.tileStreamer.stats(), pszczyna.car.position …
 const postprocessing = createPostprocessing({ renderer, scene, camera: cameraController.camera });
 const grassField = createGrassField(scene, gameWorld);
@@ -208,6 +215,7 @@ const SETTING_APPLIERS = {
   timeFlow: () => environment.setTimeFlow(settings.get("timeFlow")),
   dayLength: () => environment.setDayLength(settings.get("dayLength")),
   weather: () => environment.setWeather(settings.get("weather")),
+  season: () => environment.setSeason(settings.get("season")),
   morningMist: () => environment.setMorningMist(settings.get("morningMist")),
   cameraMode: () => { cameraController.mode = settings.get("cameraMode"); },
   fieldOfView: () => { baseFieldOfView = settings.get("fieldOfView"); },

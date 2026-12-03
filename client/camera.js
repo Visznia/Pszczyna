@@ -62,6 +62,9 @@ export class FollowCamera {
     // From the bonnet the camera is part of the car; any lag would show its insides.
     const alpha = hood ? 1 : 1 - Math.exp(-dt * this.followRate());
     this.position.lerp(desired, alpha);
+    // Behind the car on a slope the chase camera must not sink into the hill.
+    const floor = this.groundHeight?.(this.position.x, this.position.z);
+    if (floor !== undefined && this.position.y < floor + 0.8) this.position.y = floor + 0.8;
     const smoothLook = this.camera.userData.lookAt ?? lookAt.clone();
     smoothLook.lerp(lookAt, hood ? 1 : alpha);
     this.camera.userData.lookAt = smoothLook;

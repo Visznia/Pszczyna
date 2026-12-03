@@ -15,6 +15,10 @@ export const sharedUniforms = {
   uLodFadeEnd: { value: 190 },
   uGrassCenter: { value: new THREE.Vector3() },
   uGrassRadius: { value: 44 },
+  /** Season weights (spring, summer, autumn, winter), blended smoothly when changed. */
+  uSeason: { value: new THREE.Vector4(0, 1, 0, 0) },
+  /** Snow cover 0–1 (winter). */
+  uSnow: { value: 0 },
 };
 
 const COMMON = /* glsl */ `
@@ -24,6 +28,8 @@ uniform float uWetness;
 uniform float uWind;
 uniform float uLodFadeStart;
 uniform float uLodFadeEnd;
+uniform vec4 uSeason;
+uniform float uSnow;
 float pszHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float pszNoise(vec2 p) {
   vec2 i = floor(p);
@@ -31,6 +37,28 @@ float pszNoise(vec2 p) {
   vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(pszHash(i), pszHash(i + vec2(1.0, 0.0)), u.x),
              mix(pszHash(i + vec2(0.0, 1.0)), pszHash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+/** Lawn and meadow colour through the year. */
+vec3 pszSeasonGrass(vec3 c) {
+  return c * (vec3(0.93, 1.07, 0.86) * uSeason.x + uSeason.y + vec3(1.2, 0.96, 0.62) * uSeason.z + vec3(0.9, 0.88, 0.8) * uSeason.w);
+}
+/**
+ * Leaves through the year: fresh in spring, orange to yellow in autumn and dull in winter for
+ * deciduous trees; only the green (leafy) part of a colour changes, bark stays as it is.
+ */
+vec3 pszSeasonFoliage(vec3 c, float variation, float deciduous) {
+  float leafy = clamp((c.g - max(c.r, c.b)) * 8.0, 0.0, 1.0);
+  float light = (c.r + c.g + c.b) / 3.0;
+  vec3 autumnHue = mix(vec3(1.05, 0.42, 0.1), vec3(1.0, 0.78, 0.2), variation) * light * 1.25;
+  vec3 autumn = mix(c * vec3(1.08, 1.0, 0.8), autumnHue, deciduous * smoothstep(0.15, 0.55, variation + 0.25));
+  vec3 winter = mix(c * vec3(0.85, 0.9, 0.85), light * vec3(0.8, 0.66, 0.48), deciduous * 0.85);
+  vec3 seasonal = c * vec3(0.95, 1.08, 0.84) * uSeason.x + c * uSeason.y + autumn * uSeason.z + winter * uSeason.w;
+  return mix(c, seasonal, leafy);
+}
+/** Snow on surfaces facing up (up = world normal y), patchy where it is thin. */
+float pszSnowAmount(vec3 world, float up) {
+  float patches = pszNoise(world.xz * 0.35) * 0.6 + pszNoise(world.xz * 2.3) * 0.4;
+  return uSnow * smoothstep(0.3, 0.8, up) * smoothstep(0.2, 0.55, patches + uSnow * 0.25);
 }
 `;
 
@@ -50,6 +78,32 @@ function bindUniforms(shader, extra = {}) {
 function replace(source, include, code, position = "after") {
   if (!source.includes(include)) throw new Error(`Brak fragmentu shadera ${include}`);
   return source.replace(include, position === "after" ? `${include}\n${code}` : `${code}\n${include}`);
+}
+
+/** Adds `vPszWorld` (world position, instancing included) to both stages; idempotent. */
+function addWorldPosition(shader) {
+  if (shader.vertexShader.includes("vPszWorld =")) return;
+  shader.vertexShader = "varying vec3 vPszWorld;\n" + replace(shader.vertexShader, "#include <project_vertex>", /* glsl */ `
+    vec4 pszWorld4 = vec4(transformed, 1.0);
+    #ifdef USE_INSTANCING
+      pszWorld4 = instanceMatrix * pszWorld4;
+    #endif
+    vPszWorld = (modelMatrix * pszWorld4).xyz;
+  `, "before");
+  shader.fragmentShader = "varying vec3 vPszWorld;\n" + shader.fragmentShader;
+}
+
+/** Whitens up-facing surfaces under snow (before lighting, after normals are known). */
+function addSnow(shader, strength = 1) {
+  addWorldPosition(shader);
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <emissivemap_fragment>", /* glsl */ `
+    {
+      vec3 pszUpNormal = inverseTransformDirection(normal, viewMatrix);
+      float pszSnow = pszSnowAmount(vPszWorld, pszUpNormal.y) * ${strength.toFixed(3)};
+      diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.9, 0.92, 0.96), pszSnow);
+      roughnessFactor = mix(roughnessFactor, 0.7, pszSnow);
+    }
+  `, "before");
 }
 
 const WORLD_POSITION_VARYING = {
@@ -72,6 +126,8 @@ function wet(shader) {
     diffuseColor.rgb *= mix(1.0, mix(0.7, 0.5, pszPuddle), uWetness);
     `
   );
+  // Roads are ploughed: only a little slush stays in patches.
+  addSnow(shader, 0.35);
 }
 
 /**
@@ -100,8 +156,70 @@ function ground(shader) {
     diffuseColor.rgb *= mix(vec3(1.0), vec3(1.12, 1.03, 0.72), pszDry * 0.55);
     diffuseColor.rgb *= mix(vec3(1.0), vec3(0.8, 0.92, 0.78), pszLush * 0.5);
     diffuseColor.rgb *= mix(1.0, 0.72, uWetness);
+    diffuseColor.rgb = pszSeasonGrass(diffuseColor.rgb);
     `
   );
+  addSnow(shader, 1);
+}
+
+/**
+ * Farmland: crops drawn procedurally per field. Per-vertex `fieldInfo` = (crop, row
+ * direction x, row direction z, seed); crops: 0 cereal, 1 rapeseed, 2 maize, 3 root crops /
+ * ploughland, 4 hay meadow. Rows, tramlines and colours follow the season.
+ */
+function field(shader) {
+  bindUniforms(shader);
+  shader.vertexShader = "attribute vec4 fieldInfo;\nvarying vec4 vField;\n" +
+    replace(shader.vertexShader, "#include <begin_vertex>", "vField = fieldInfo;");
+  addWorldPosition(shader);
+  shader.fragmentShader = "varying vec4 vField;\n" + replace(shader.fragmentShader, "#include <color_fragment>", /* glsl */ `
+    {
+      vec2 pszDir = normalize(vField.yz + vec2(1e-5, 0.0));
+      float crop = floor(vField.x + 0.5);
+      float seed = vField.w;
+      vec2 p = vPszWorld.xz;
+      float along = dot(p, pszDir);
+      float across = dot(p, vec2(-pszDir.y, pszDir.x));
+      // Rows fade to their average once they get smaller than a pixel (no moire).
+      float pszFootprint = fwidth(across);
+      float rows = mix(0.5, 0.5 + 0.5 * sin(across * 6.2831853 / 0.75), clamp(1.0 - pszFootprint / 0.35, 0.0, 1.0));
+      float fine = mix(0.5, 0.5 + 0.5 * sin(across * 6.2831853 / 0.18 + pszNoise(p * 0.7) * 2.0), clamp(1.0 - pszFootprint / 0.09, 0.0, 1.0));
+      float tram = mod(across + seed * 37.0, 18.0);
+      float tracks = max(smoothstep(0.22, 0.0, abs(tram - 0.9)), smoothstep(0.22, 0.0, abs(tram - 2.7)))
+        * clamp(1.0 - fwidth(across) / 0.5, 0.3, 1.0);
+      float pszPatch = pszNoise(p * 0.045 + seed * 13.0) * 0.6 + pszNoise(p * 0.35) * 0.4;
+      vec3 soil = mix(vec3(0.36, 0.27, 0.19), vec3(0.46, 0.37, 0.27), pszNoise(p * 0.8));
+      vec3 sp; vec3 su; vec3 au; vec3 wi;
+      float rowsSp = 0.0; float rowsSu = 0.0; float rowsAu = 0.0; float rowsWi = 0.0;
+      if (crop < 0.5) {
+        sp = vec3(0.33, 0.5, 0.2); su = vec3(0.8, 0.67, 0.36); au = vec3(0.74, 0.66, 0.47); wi = vec3(0.34, 0.42, 0.24);
+        rowsSp = 0.35; rowsAu = 0.25; rowsWi = 0.55;
+      } else if (crop < 1.5) {
+        sp = vec3(0.95, 0.84, 0.16); su = vec3(0.5, 0.48, 0.28); au = vec3(0.4, 0.47, 0.24); wi = vec3(0.3, 0.4, 0.21);
+        rowsAu = 0.4; rowsWi = 0.3;
+      } else if (crop < 2.5) {
+        sp = vec3(0.3, 0.45, 0.2); su = vec3(0.24, 0.42, 0.16); au = vec3(0.66, 0.58, 0.38); wi = soil * 1.05;
+        rowsSp = 0.85; rowsSu = 0.45; rowsAu = 0.5; rowsWi = 0.6;
+      } else if (crop < 3.5) {
+        sp = soil; su = vec3(0.28, 0.44, 0.19); au = soil * 0.95; wi = soil;
+        rowsSp = 0.9; rowsSu = 0.6; rowsAu = 0.9; rowsWi = 0.9;
+      } else {
+        sp = vec3(0.42, 0.56, 0.26); su = vec3(0.52, 0.6, 0.3); au = vec3(0.5, 0.55, 0.3); wi = vec3(0.45, 0.5, 0.32);
+        // Mown swathes in summer.
+        su *= 0.9 + 0.12 * step(0.5, fract(across / 3.2));
+      }
+      vec3 crop3 = sp * uSeason.x + su * uSeason.y + au * uSeason.z + wi * uSeason.w;
+      float rowAmount = rowsSp * uSeason.x + rowsSu * uSeason.y + rowsAu * uSeason.z + rowsWi * uSeason.w;
+      // Row crops show soil between the rows; dense crops only a faint texture.
+      vec3 colour = mix(crop3, soil, rowAmount * (1.0 - rows) * 0.85);
+      colour *= 0.9 + 0.12 * fine;
+      colour *= 0.88 + 0.24 * pszPatch;
+      colour = mix(colour, soil * 0.9, tracks * (crop < 3.5 ? 0.55 : 0.2));
+      // Colours above are picked in sRGB; lighting works in linear space.
+      diffuseColor.rgb *= pow(colour, vec3(2.2));
+    }
+  `);
+  addSnow(shader, 1);
 }
 
 /**
@@ -222,6 +340,7 @@ function roof(shader) {
       .replace("mapN.xy *= normalScale;", "mapN.xy *= normalScale * (vRoofStyle < 0.5 ? 1.0 : 0.05);"));
   shader.fragmentShader = replace(shader.fragmentShader, "#include <metalnessmap_fragment>",
     "if (vRoofStyle > 0.5 && vRoofStyle < 1.5) { metalnessFactor = 0.55; roughnessFactor = 0.42; }");
+  addSnow(shader, 0.95);
 }
 
 /** Street lamps glow faintly by day and brightly (into the bloom) at night. */
@@ -245,8 +364,9 @@ function lightPool(shader) {
 }
 
 /** Wind sway for GLB trees (bending grows with height) plus the far LOD dither fade. */
-function treeWind(shader) {
+function treeWind(shader, material) {
   bindUniforms(shader);
+  addFoliageSeason(shader, material.userData.shaderParams?.deciduous ? 1 : 0);
   shader.vertexShader = replace(shader.vertexShader, "#include <begin_vertex>", /* glsl */ `
     #ifdef USE_INSTANCING
       vec3 pszInstance = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
@@ -264,9 +384,27 @@ function treeWind(shader) {
   `);
 }
 
-/** Simple sphere/cone crowns: the whole crown sways, more at the top. */
+/**
+ * Seasonal leaf colour (per instance variation) and snow on top of the crown. Leaves are
+ * told apart from bark by their colour, so one material can carry both.
+ */
+function addFoliageSeason(shader, deciduous) {
+  shader.vertexShader = "varying float vPszLeafVariation;\n" + replace(shader.vertexShader, "#include <begin_vertex>", /* glsl */ `
+    #ifdef USE_INSTANCING
+      vPszLeafVariation = pszHash(vec2(instanceMatrix[3][0], instanceMatrix[3][2]) * 0.37);
+    #else
+      vPszLeafVariation = 0.5;
+    #endif
+  `);
+  shader.fragmentShader = "varying float vPszLeafVariation;\n" + replace(shader.fragmentShader, "#include <color_fragment>",
+    `diffuseColor.rgb = pszSeasonFoliage(diffuseColor.rgb, vPszLeafVariation, ${deciduous.toFixed(1)});`);
+  addSnow(shader, 0.75);
+}
+
+/** Bush crowns (hedges): the whole crown sways, more at the top. */
 function crownWind(shader) {
   bindUniforms(shader);
+  addFoliageSeason(shader, 1);
   shader.vertexShader = replace(shader.vertexShader, "#include <begin_vertex>", /* glsl */ `
     #ifdef USE_INSTANCING
       vec2 pszBase = vec2(instanceMatrix[3][0], instanceMatrix[3][2]);
@@ -287,10 +425,33 @@ function grassBlades(shader) {
       vec3 pszRoot = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
       float pszEdge = 1.0 - smoothstep(uGrassRadius * 0.7, uGrassRadius, distance(pszRoot.xz, uGrassCenter.xz));
       transformed *= pszEdge;
+      // Under snow only the tips show; autumn grass lies a little lower.
+      transformed.y *= 1.0 - uSnow * 0.65 - uSeason.z * 0.1;
       float pszPhase = dot(pszRoot.xz, vec2(0.31, 0.23));
       transformed.xz += vec2(sin(uTime * 2.1 + pszPhase), cos(uTime * 1.7 + pszPhase)) * uWind * 0.12 * transformed.y * transformed.y;
     `);
   // Both sides of a blade shade like the lawn (no flipped, dark back faces).
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <normal_fragment_begin>", "normal = normalize(vNormal);");
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <color_fragment>", `
+    diffuseColor.rgb = pszSeasonGrass(diffuseColor.rgb);
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.82, 0.85, 0.88), uSnow * 0.55);
+  `);
+}
+
+/** Wildflowers in meadows: sway like grass, bloom in spring and summer only. */
+function flowers(shader) {
+  bindUniforms(shader, { uGrassCenter: sharedUniforms.uGrassCenter, uGrassRadius: sharedUniforms.uGrassRadius });
+  shader.vertexShader = "uniform vec3 uGrassCenter;\nuniform float uGrassRadius;\n" +
+    replace(shader.vertexShader, "#include <begin_vertex>", /* glsl */ `
+      vec3 pszRoot = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
+      float pszEdge = 1.0 - smoothstep(uGrassRadius * 0.7, uGrassRadius, distance(pszRoot.xz, uGrassCenter.xz));
+      float pszBloom = uSeason.x * 0.8 + uSeason.y + uSeason.z * 0.15;
+      transformed *= pszEdge * pszBloom;
+      float pszPhase = dot(pszRoot.xz, vec2(0.29, 0.21));
+      transformed.xz += vec2(sin(uTime * 2.3 + pszPhase), cos(uTime * 1.9 + pszPhase)) * uWind * 0.1 * transformed.y * transformed.y;
+    `);
+  // Stems (dark vertex colour) stay green; only the white heads take the instance colour.
+  shader.vertexShader = replace(shader.vertexShader, "#include <color_vertex>", "if (color.r < 0.5) vColor.xyz = color.xyz;");
   shader.fragmentShader = replace(shader.fragmentShader, "#include <normal_fragment_begin>", "normal = normalize(vNormal);");
 }
 
@@ -300,6 +461,13 @@ function grassBlades(shader) {
  */
 function impostor(shader, material) {
   bindUniforms(shader);
+  // Leaf colour per instance (the card has no bark worth keeping apart).
+  shader.vertexShader = "varying float vPszLeafVariation;\nvarying vec3 vPszWorld;\n" + shader.vertexShader;
+  shader.fragmentShader = "varying float vPszLeafVariation;\nvarying vec3 vPszWorld;\n" + replace(shader.fragmentShader, "#include <color_fragment>",
+    `diffuseColor.rgb = pszSeasonFoliage(diffuseColor.rgb, vPszLeafVariation, ${material.userData.shaderParams?.deciduous ? "1.0" : "0.0"});`);
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <emissivemap_fragment>", /* glsl */ `
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.9, 0.92, 0.96), pszSnowAmount(vPszWorld, 0.7) * 0.5);
+  `, "before");
   const frames = material.userData.shaderParams?.frames ?? 8;
   shader.vertexShader = replace(shader.vertexShader, "#include <project_vertex>", /* glsl */ `
     vec3 pszRoot = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
@@ -316,6 +484,8 @@ function impostor(shader, material) {
     #ifdef USE_MAP
       vMapUv = vec2((uv.x + pszFrame) / ${frames.toFixed(1)}, uv.y);
     #endif
+    vPszLeafVariation = pszHash(pszRoot.xz * 0.37);
+    vPszWorld = pszWorld;
     mvPosition = viewMatrix * vec4(pszWorld, 1.0);
     gl_Position = projectionMatrix * mvPosition;
   `);
@@ -329,7 +499,7 @@ function impostor(shader, material) {
   `);
 }
 
-const PATCHES = { wet, ground, facade, roof, lamp, lightPool, treeWind, crownWind, grassBlades, impostor };
+const PATCHES = { wet, ground, field, facade, roof, lamp, lightPool, treeWind, crownWind, grassBlades, flowers, impostor };
 
 /** Idempotently installs the shader extension named by `material.userData.shader`. */
 export function applyMaterialShader(material) {

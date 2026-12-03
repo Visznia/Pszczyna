@@ -281,6 +281,38 @@ function chainLink() {
   return { map };
 }
 
+/**
+ * Wooden picket fence: 10 boards per metre with pointed tops on two rails. One tile spans
+ * 1 m along the fence and the whole fence height (v = 0 bottom, 1 top).
+ */
+function picketFence() {
+  const data = generate((u, t) => {
+    const x = (u * 10) % 1;
+    const grain = 0.86 + Math.sin(u * 900 + Math.sin(t * 40) * 2) * 0.04 + Math.sin(u * 10 * 6.28 + 1.3) * 0.03;
+    const rail = (t > 0.2 && t < 0.27) || (t > 0.74 && t < 0.81);
+    let board = x > 0.08 && x < 0.76;
+    // Pointed tops (t = 0 is the top edge of the texture).
+    if (board && t < 0.1) board = Math.abs(x - 0.42) < (t / 0.1) * 0.34;
+    if (!board && !rail) return { r: 0, g: 0, b: 0, a: 0, roughness: 1, height: 0 };
+    const shade = board ? grain : 0.62;
+    return { r: shade, g: shade, b: shade, a: 1, roughness: 0.85, height: board ? 1 : 0.5 };
+  }, 256);
+  return { map: toTexture(data.albedo, data.size, { srgb: true }) };
+}
+
+/** Steel bar panel fence: 8 vertical bars per metre in a frame (one tile = 1 m × height). */
+function panelFence() {
+  const data = generate((u, t) => {
+    const x = (u * 8) % 1;
+    const bar = x < 0.16;
+    const frame = t < 0.035 || t > 0.965 || (t > 0.47 && t < 0.5);
+    if (!bar && !frame) return { r: 0, g: 0, b: 0, a: 0, roughness: 1, height: 0 };
+    const shade = bar ? 0.82 + Math.sin(x / 0.16 * Math.PI) * 0.12 : 0.88;
+    return { r: shade, g: shade, b: shade, a: 1, roughness: 0.5, height: 1 };
+  }, 256);
+  return { map: toTexture(data.albedo, data.size, { srgb: true }) };
+}
+
 export function createTextureLibrary() {
   const road = asphalt();
   const pavers = paving();
@@ -304,12 +336,14 @@ export function createTextureLibrary() {
     roofNormal: roof.normalMap,
     roofRough: roof.roughnessMap,
     fence: chainLink().map,
+    fencePicket: picketFence().map,
+    fencePanel: panelFence().map,
   };
 }
 
 /** Texture names used by world geometry; inside the worker each becomes a token. */
 export const TEXTURE_NAMES = [
   "road", "roadNormal", "roadRough", "paving", "pavingNormal", "pavingRough",
-  "facade", "facadeNormal", "facadeRough", "roof", "roofNormal", "roofRough", "fence",
+  "facade", "facadeNormal", "facadeRough", "roof", "roofNormal", "roofRough", "fence", "fencePicket", "fencePanel",
   "lawn", "lawnNormal", "lawnRough",
 ];

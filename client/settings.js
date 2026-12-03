@@ -145,6 +145,13 @@ export function createSettingsSchema(gameConfig = {}) {
           options: [["clear", "Bezchmurnie"], ["cloudy", "Pochmurno"], ["rain", "Deszcz"], ["fog", "Mgła"]],
         },
         { key: "morningMist", label: "Poranne mgły", type: "checkbox", default: graphics.morningMist ?? true },
+        {
+          key: "season",
+          label: "Pora roku",
+          type: "select",
+          default: "summer",
+          options: [["auto", "Według daty"], ["spring", "Wiosna"], ["summer", "Lato"], ["autumn", "Jesień"], ["winter", "Zima"]],
+        },
       ],
     },
     {

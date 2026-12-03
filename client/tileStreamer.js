@@ -74,8 +74,9 @@ export function createTileStreamer({ scene, world, physics, minimap, baseUrl, ga
       group.traverse((object) => {
         if (object.userData.treeBatch) world.registerTreeBatch(object);
       });
-      const colliders = message.colliders.map((collider) =>
-        physics.addTrimesh(collider.positions, collider.indices, collider)
+      const colliders = message.colliders.map((collider) => collider.kind === "heightfield"
+        ? physics.addHeightfield(collider)
+        : physics.addTrimesh(collider.positions, collider.indices, collider)
       );
       minimap?.addBuildings?.(key, message.footprints);
       const entry = { group, colliders };

@@ -116,9 +116,9 @@ test("walkways inside and outside open areas render with compatible geometry", (
 
   const walkwayMeshes = world.scene.children.filter((child) => child.isMesh);
   assert.equal(walkwayMeshes.length, 2);
-  // The flat walkway is a depth-test-free ground layer; the raised sidewalk is a real slab.
+  // The flat walkway is a ground layer (writes no depth); the raised sidewalk is a real slab.
   assert.deepEqual(
-    new Set(walkwayMeshes.map((mesh) => mesh.material.depthTest)),
+    new Set(walkwayMeshes.map((mesh) => Boolean(mesh.userData.groundLayer) && !mesh.material.depthWrite)),
     new Set([true, false])
   );
   assert.deepEqual(
@@ -153,6 +153,9 @@ test("fully clipped walkways do not attempt to merge an empty geometry group", (
       points: [{ lon: 0, lat: 0 }, { lon: 10, lat: 0 }],
     },
   ]));
+  // The footway is fully clipped; the road itself is part of the carriageway surface.
+  assert.equal(world.scene.children.filter((child) => child.isMesh).length, 0);
+  world.addRoadSurface(world.roadNetwork.extract({ minX: -10, maxX: 30, minZ: -20, maxZ: 20 }));
   assert.equal(world.scene.children.filter((child) => child.isMesh).length, 1);
 });
 

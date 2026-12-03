@@ -137,6 +137,13 @@ export function sunDirection(hours, target = new THREE.Vector3()) {
   return target.set(east, up, -north).normalize();
 }
 
+export const SEASONS = ["spring", "summer", "autumn", "winter"];
+
+/** Meteorological seasons: March–May spring, June–August summer and so on. */
+export function seasonOfDate(date) {
+  return SEASONS[Math.floor(((date.getMonth() + 10) % 12) / 3)];
+}
+
 export function createEnvironment({ renderer, scene, config = {} }) {
   const state = {
     hours: config.startHour ?? 13,
@@ -150,6 +157,7 @@ export function createEnvironment({ renderer, scene, config = {} }) {
     night: 0,
     mist: 0,
     morningMist: config.morningMist !== false,
+    season: null,
   };
 
   // --- lights -------------------------------------------------------------------------
@@ -326,6 +334,23 @@ export function createEnvironment({ renderer, scene, config = {} }) {
     const wet = sharedUniforms.uWetness;
     const wetTarget = target.rain;
     wet.value += (wetTarget - wet.value) * (1 - Math.exp(-dt / (wetTarget > wet.value ? 10 : 45)));
+    easeSeason(1 - Math.exp(-dt / 2.5));
+  }
+
+  /** Moves the season weights (and snow cover) towards the chosen season; `rate` 1 jumps. */
+  function easeSeason(rate) {
+    if (!state.season) return;
+    const weights = sharedUniforms.uSeason.value;
+    const index = SEASONS.indexOf(state.season);
+    const target = [0, 1, 2, 3].map((i) => (i === index ? 1 : 0));
+    weights.set(
+      weights.x + (target[0] - weights.x) * rate,
+      weights.y + (target[1] - weights.y) * rate,
+      weights.z + (target[2] - weights.z) * rate,
+      weights.w + (target[3] - weights.w) * rate,
+    );
+    const snow = sharedUniforms.uSnow;
+    snow.value += (weights.w * 0.9 - snow.value) * rate;
   }
 
   return {
@@ -367,6 +392,17 @@ export function createEnvironment({ renderer, scene, config = {} }) {
     setTimeFlow(enabled) {
       state.timeFlow = enabled;
     },
+    get season() {
+      return state.season;
+    },
+    /** `auto` follows today's date; the first call applies at once, later ones blend. */
+    setSeason(name, date = new Date()) {
+      const season = name === "auto" ? seasonOfDate(date) : name;
+      if (!SEASONS.includes(season)) throw new Error(`Nieznana pora roku: ${name}`);
+      const first = state.season === null;
+      state.season = season;
+      if (first) easeSeason(1);
+    },
     setWeather(name) {
       if (!WEATHER[name]) throw new Error(`Nieznana pogoda: ${name}`);
       state.weather = name;
@@ -395,9 +431,9 @@ export function createEnvironment({ renderer, scene, config = {} }) {
       const texel = (shadowExtent * 2) / keyLight.shadow.mapSize.width;
       const centerX = Math.round(focus.x / texel) * texel;
       const centerZ = Math.round(focus.z / texel) * texel;
-      keyLight.target.position.set(centerX, 0, centerZ);
+      keyLight.target.position.set(centerX, focus.y, centerZ);
       const lift = Math.max(direction.y, 0.12);
-      keyLight.position.set(centerX + direction.x * 300, lift * 300, centerZ + direction.z * 300);
+      keyLight.position.set(centerX + direction.x * 300, focus.y + lift * 300, centerZ + direction.z * 300);
       keyLight.target.updateMatrixWorld();
       keyLight.updateMatrixWorld();
 

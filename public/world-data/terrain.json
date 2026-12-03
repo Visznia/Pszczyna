@@ -1,0 +1,12 @@
+{
+  "source": "GUGiK, Numeryczny Model Terenu (NMT, PL-KRON86-NH), usługa WCS",
+  "license": "Dane GUGiK udostępniane bezpłatnie (art. 40a ustawy Prawo geodezyjne i kartograficzne)",
+  "cellSize": 10,
+  "x0": -15700,
+  "z0": -15500,
+  "width": 3012,
+  "height": 2676,
+  "baseHeight": 272.87,
+  "scale": 0.01,
+  "file": "terrain.bin"
+}
