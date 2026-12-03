@@ -136,7 +136,8 @@ Wykorzystywane dodatkowo znaczniki OSM:
 - `maxspeed` (także `PL:urban`, `PL:zone30` itp.) — znak ograniczenia prędkości w HUD, który
   pulsuje przy przekroczeniu; bez znacznika przyjmowane są polskie domyślne wartości dla
   `residential` (50) i `living_street` (20),
-- `bridge=*` — balustrady wzdłuż mostów; `tunnel=*` — przepusty i tunele kolejowe nie są rysowane
+- `bridge=*` + `layer=*` — mosty i wiadukty na osobnych poziomach; `tunnel=*` — tunele i przejścia
+  pod drogą nie są rysowane, ale nasyp nad nimi jest odtwarzany
   na powierzchni; nieczynne linie kolejowe (`abandoned`, `disused`) są pomijane,
 - `highway=traffic_signals/stop/give_way` — sygnalizatory (na szerokich drogach z wysięgnikiem),
   znaki B-20 i A-7 oraz linie zatrzymania i „zęby rekina”. Eksporter wyznacza z topologii węzłów,
@@ -199,12 +200,16 @@ Skrypt (`scripts/fetch-terrain.mjs`) pobiera obszar mapy z marginesem w kawałka
 z rozdzielczością 10 m w układzie EPSG:2180 (pamięć podręczna w `.terrain-cache/`, ok. 32 MB),
 skleja je i przepróbkowuje do siatki 10 m w lokalnym układzie gry. Wynik to
 `public/world-data/terrain.json` (opis siatki) i `terrain.bin` (Int16, centymetry względem
-wysokości terenu w punkcie początkowym mapy, ok. 16 MB). Dane GUGiK są udostępniane bezpłatnie
+wysokości terenu w punkcie początkowym mapy). Wokół mostów, tuneli i łącznic węzłów
+(`*_link`), gdzie nasypy i wykopy są węższe niż 10 m, skrypt pobiera dodatkowo wycinki NMT
+o rozdzielczości 1 m i zapisuje je w `terrain-detail.bin` (wycinki przechodzą w siatkę 10 m
+na pasie 12 m przy krawędzi). Dla węzła w Tychach: `terrain.bin` 1,9 MB, `terrain-detail.bin`
+4,7 MB (10 wycinków). Dane GUGiK są udostępniane bezpłatnie
 (art. 40a ustawy Prawo geodezyjne i kartograficzne). Bez tych plików świat jest płaski.
 Nic nie jest dodawane sztucznie — wzniesienia poza danymi NMT (np. Beskidy) nie istnieją.
 
-- Każdy kafelek ma własną siatkę terenu co 8 m i kolizję typu heightfield w Rapierze; poza
-  kafelkami leży zgrubna siatka co 64 m.
+- Każdy kafelek ma własną siatkę terenu co 8 m (co 2 m tam, gdzie są wycinki 1 m) i kolizję
+  typu heightfield w Rapierze; poza kafelkami leży zgrubna siatka co 64 m.
 - Po zbudowaniu kafelka jego obiekty są „nakładane” na teren (`drapeTile`): płaskie warstwy
   (obszary, woda, jezdnie, oznakowanie) i niska geometria są dzielone na krótkie odcinki
   i przesuwane wierzchołek po wierzchołku, a drzewa i drobne obiekty — o wysokość terenu
@@ -216,13 +221,36 @@ Nic nie jest dodawane sztucznie — wzniesienia poza danymi NMT (np. Beskidy) ni
 - Malowane warstwy gruntu nie zapisują głębokości, ale testują ją względem kopii terenu
   obniżonej o 0,8 m, rysowanej najpierw (`terrainDepthMesh`) — wzniesienie zasłania więc
   to, co leży za nim.
-- Mosty (`bridge=*` w OSM) nie leżą na NMT, który w dolinie schodzi do rzeki: pomost biegnie
-  prosto między wysokościami terenu na obu końcach (`client/terrain.js`). Most to konstrukcja
-  (`addBridges`): płyta 0,75 m pod pomostem widoczna tam, gdzie grunt opada, gzyms wzdłuż
-  krawędzi ze stalową balustradą (mosty drogowe i kładki) albo dźwigary blachownicowe (mosty
-  kolejowe), przyczółki w miejscu, gdzie zaczyna się prześwit, oraz kolizja pomostu
-  i balustrad. NMT 10 m wygładza koryta rzek, więc prześwit pod mostami wynosi zwykle
-  0,5–1,6 m.
+- Mosty i wiadukty (`bridge=*` w OSM) nie są w NMT, który pod nimi schodzi do drogi lub rzeki
+  (`bridgeDecks` w `client/world.js`, `deckProfile` w `client/terrain.js`):
+  - Odcinki jednego wiaduktu (OSM dzieli je na wiele dróg) tworzą łańcuch: wysokości połączeń
+    wewnątrz są interpolowane wzdłuż łańcucha.
+  - Końce łańcucha nie biorą wysokości z NMT w samym węźle (tam model ma dół po usuniętym
+    przyczółku), tylko z przedłużenia niwelety drogi dojazdowej, dopasowanej 8–24 m przed
+    mostem (`bridgeApproaches`). Dojazd jest do tej wysokości nasypywany, więc droga
+    przechodzi w pomost bez uskoku.
+  - Pomost biegnie prosto między końcami i jest podnoszony łukiem pionowym tak, by zachować
+    skrajnię nad tym, co przecina: droga 4,7 m, ścieżka 2,6 m, droga polna 3,5 m, kolej 6 m,
+    woda 1 m (plus grubość płyty). Niższe poziomy liczone są najpierw, więc wiadukt nad
+    wiaduktem omija pomost pod sobą. Łuk nie może być stromszy niż 8 % (kolej 3 %, ścieżki
+    12 %): gdy dane nie zostawiają miejsca na pełną skrajnię, pomost zostaje niższy.
+  - Grunt pod pomostem jest obniżany co najmniej pod spód płyty, żeby resztki nasypu z NMT
+    nie przebijały jezdni.
+  - Każdy poziom (`layer`) ma własną sieć jezdni z oznakowaniem, więc droga pod wiaduktem
+    i wiadukt nad nią są osobnymi nawierzchniami.
+  - Konstrukcja (`addBridges`): płyta 0,6–1,4 m zależnie od rodzaju drogi, gzyms ze stalową
+    balustradą (mosty drogowe i kładki) albo dźwigary (kolejowe), bariery energochłonne na
+    drogach głównych, przyczółki tam, gdzie zaczyna się prześwit, filary z oczepem co
+    najwyżej co 32 m (przesuwane tak, by nie stały na jezdni, torach ani w wodzie), a także
+    kolizja pomostu i balustrad (na wysokości pomostu, tak jak heightfield pod drogami, i z
+    3-metrową płytą przejściową na końcach, która łagodnie schodzi w grunt). Pomost ma własną
+    warstwę głębokości, więc spód płyty nie przebija przez nawierzchnię.
+  - Pochylenie auta liczone jest od powierzchni, na której ono jest: pomostu, gdy jedzie po
+    moście, a drogi pod spodem, gdy przejeżdża pod wiaduktem.
+- Przejścia pod drogą (`tunnel=*`) to w NMT doły: model usuwa także krótkie wiadukty, więc
+  droga nad przejazdem wpadałaby w 6-metrową dziurę. `underpassFills` odtwarza tam nasyp —
+  koronę o szerokości jezdni między krawędziami dołu i skarpy 6 m po bokach. Same tunele nie
+  są rysowane.
 - Samochód dostaje pochylenie od nachylenia terenu, a kamera trzyma się co najmniej 0,8 m
   nad gruntem.
 

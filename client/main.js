@@ -97,7 +97,7 @@ const startupProgress = setInterval(() => {
   setLoadingText(`Budowanie okolicy… ${loaded}/${wanted}`);
 }, 150);
 
-const car = new Car(scene, worldPhysics, spawn, gameConfig.car, (x, z) => gameWorld.surfaceHeight(x, z));
+const car = new Car(scene, worldPhysics, spawn, gameConfig.car, (x, z, nearY) => gameWorld.surfaceHeight(x, z, nearY));
 await Promise.all([car.modelReady, startupTiles]);
 clearInterval(startupProgress);
 console.info(`Start: ${Math.round(performance.now())} ms, kafelki: ${tileStreamer.stats().loaded}`);

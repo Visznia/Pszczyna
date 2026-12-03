@@ -120,6 +120,39 @@ export function readTiff(buffer) {
   return { width, height, data, noData };
 }
 
+/**
+ * Rectangles (local metres, x0/z0/x1/z1) that get the 1 m terrain model: around every bridge
+ * and tunnel (80 m) and interchange ramp (40 m), merged where they overlap.
+ */
+export function detailRects(ways, toLocal) {
+  const rects = [];
+  for (const way of ways) {
+    const margin = way.bridge || way.tunnel ? 80 : /_link$/.test(way.type ?? "") ? 40 : -1;
+    if (margin < 0 || way.points.length < 2) continue;
+    const points = way.points.map((point) => toLocal(point.lon, point.lat));
+    rects.push({
+      x0: Math.floor(Math.min(...points.map((point) => point.x)) - margin),
+      z0: Math.floor(Math.min(...points.map((point) => point.z)) - margin),
+      x1: Math.ceil(Math.max(...points.map((point) => point.x)) + margin),
+      z1: Math.ceil(Math.max(...points.map((point) => point.z)) + margin),
+    });
+  }
+  for (let merged = true; merged;) {
+    merged = false;
+    for (let i = 0; i < rects.length && !merged; i++) {
+      for (let j = i + 1; j < rects.length && !merged; j++) {
+        const [a, b] = [rects[i], rects[j]];
+        if (a.x0 < b.x1 && b.x0 < a.x1 && a.z0 < b.z1 && b.z0 < a.z1) {
+          rects[i] = { x0: Math.min(a.x0, b.x0), z0: Math.min(a.z0, b.z0), x1: Math.max(a.x1, b.x1), z1: Math.max(a.z1, b.z1) };
+          rects.splice(j, 1);
+          merged = true;
+        }
+      }
+    }
+  }
+  return rects;
+}
+
 /** Fills invalid samples (NaN) from valid neighbours, ring by ring. */
 export function fillGaps(data, width, height) {
   let missing = 0;

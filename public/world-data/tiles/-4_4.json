@@ -1,0 +1,1 @@
+{"buildings":[],"trees":[],"pois":[{"kind":"crossing","name":null,"lon":19.0078924,"lat":50.109964},{"kind":"crossing","name":null,"lon":19.0080769,"lat":50.1099595},{"kind":"give_way","name":null,"lon":19.0097538,"lat":50.1111803,"approaches":[{"dx":0.419,"dz":-0.908,"width":4.5,"oneway":true,"back":0}]}],"obstacles":[]}

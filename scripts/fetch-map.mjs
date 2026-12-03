@@ -5,7 +5,7 @@ import { buildWorldData, mergeOsmDocuments, parseOsmXml, serializeWorldData, spl
 
 // Usage: npm run fetch-map -- [plik.osm ...]
 // Without arguments every default source that exists is merged (duplicates are removed by OSM id).
-const DEFAULT_SOURCES = ["map_pszczyna.osm", "map.osm"];
+const DEFAULT_SOURCES = ["tychy węzeł.osm"];
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const outputDir = path.join(root, "public", "world-data");

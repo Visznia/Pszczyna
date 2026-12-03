@@ -4,7 +4,7 @@ import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { TEXTURE_NAMES } from "./textures.js";
 import { buildRoadNetwork, simplifyPolyline } from "./roadNetwork.js";
 import { applyMaterialShader } from "./materialShaders.js";
-import { FLAT_TERRAIN, loadTerrain } from "./terrain.js";
+import { FLAT_TERRAIN, deckProfile, loadTerrain } from "./terrain.js";
 import { buildPlots, findMedianRails, gateInterval, isDualCarriagewayCandidate } from "./roadsideDetails.js";
 
 const TREE_MODEL_URLS = {
@@ -212,7 +212,57 @@ const BRIDGE = { cornice: 0.45, corniceHeight: 0.22, slab: 0.75, railing: 1.05, 
 /** Half width of a bridge deck: the carriageway, path or track bed it carries. */
 export function bridgeHalfWidth(way, isRail = false) {
   if (isRail) return 2;
-  return Math.max(1, (way.width ?? (NON_DRIVEABLE_WAY_TYPES.has(way.type) ? 1.8 : 4)) / 2);
+  return Math.max(0.9, (way.width ?? (NON_DRIVEABLE_WAY_TYPES.has(way.type) ? 1.8 : 4)) / 2);
+}
+
+const MAJOR_BRIDGE_ROADS = new Set([
+  "motorway", "motorway_link", "trunk", "trunk_link", "primary", "primary_link", "secondary", "secondary_link",
+]);
+
+/** Depth (m) of a bridge slab below its deck: deeper for viaducts of major roads. */
+export function bridgeSlab(way, isRail = false) {
+  if (isRail) return 1.2;
+  if (MAJOR_BRIDGE_ROADS.has(way.type)) return 1.4;
+  return NON_DRIVEABLE_WAY_TYPES.has(way.type) ? 0.6 : 0.9;
+}
+
+/** Clearance (m) a bridge leaves above a way of this kind passing beneath it. */
+function clearanceUnder(way, kind) {
+  if (kind === "rail") return 6;
+  if (kind === "water") return 1;
+  if (NON_DRIVEABLE_WAY_TYPES.has(way.type)) return way.type === "track" ? 3.5 : 2.6;
+  return 4.7;
+}
+
+/** Steepest grade a deck's crest may give: railways climb little, paths and steps much. */
+function deckMaxGrade(way, isRail) {
+  if (isRail) return 0.03;
+  return NON_DRIVEABLE_WAY_TYPES.has(way.type) ? 0.12 : 0.08;
+}
+
+/** Level of a way: 0 on the ground, the OSM layer (at least 1) for bridges. */
+export function wayLevel(way) {
+  if (!way?.bridge) return 0;
+  return Math.max(1, Math.round(Number(way.layer)) || 1);
+}
+
+// An underpass pit: the ground along a road over a tunnel drops by more than this (m) and
+// rises back within this many metres either side of the crossing.
+const UNDERPASS_DEPTH = 0.7;
+const UNDERPASS_REACH = 40;
+// The grade of the road leading onto a bridge is fitted over this stretch (m from its end).
+const APPROACH_FIT = [8, 24];
+
+function segmentCrossing(a, b, c, d) {
+  const rx = b.x - a.x;
+  const rz = b.z - a.z;
+  const sx = d.x - c.x;
+  const sz = d.z - c.z;
+  const denominator = rx * sz - rz * sx;
+  if (Math.abs(denominator) < 1e-9) return null;
+  const t = ((c.x - a.x) * sz - (c.z - a.z) * sx) / denominator;
+  const u = ((c.x - a.x) * rz - (c.z - a.z) * rx) / denominator;
+  return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? t : null;
 }
 const ROAD_GRID_STEP = 0.5;
 const NO_KERB_WAY_TYPES = new Set(["motorway", "motorway_link", "construction", "raceway"]);
@@ -261,6 +311,7 @@ const WALKABLE_WAY_TYPES = new Set([
 
 // Country roads: ditches along kerbless edges and guide posts (U-1a) beside them.
 const COUNTRY_ROAD_TYPES = new Set(["primary", "secondary", "tertiary", "unclassified", "residential", "primary_link", "secondary_link", "tertiary_link"]);
+const WATER_AREA_KINDS = new Set(["water"]);
 const DITCH_AREA_KINDS = new Set(["farmland", "grass", "forest", "wetland", "orchard"]);
 const DITCH = { inner: 0.9, centre: 1.9, outer: 2.9, depth: 0.5 };
 const GUIDE_POST_SPACING = 50;
@@ -916,23 +967,371 @@ export class GameWorld {
     return this.terrain.heightAt(x, z);
   }
 
-  /** Height of the driving surface: bridge decks over the terrain. */
-  surfaceHeight(x, z) {
-    return this.terrain.surfaceHeight(x, z);
+  /**
+   * Height of what stands at (x, z): a bridge deck when (x, z) is on the carriageway of a
+   * bridge and not beside a road beneath it, the ground otherwise. With `nearY` (e.g. a car's
+   * height) it is the highest surface there (ground or a deck of any level) not above nearY + 1.5,
+   * so a car on a deck follows the deck and one beneath it the road.
+   */
+  surfaceHeight(x, z, nearY = null) {
+    const terrain = this.terrain;
+    if (terrain.flat) return 0;
+    if (nearY !== null && Number.isFinite(nearY)) {
+      let best = terrain.heightAt(x, z);
+      for (const level of this.levelNetworks?.keys() ?? []) {
+        if (level === 0) continue;
+        const deck = terrain.bridgeHeightAt(x, z, level);
+        if (deck !== null && deck <= nearY + 1.5 && deck > best) best = deck;
+      }
+      return best;
+    }
+    const sample = this.roadNetwork?.sample(x, z);
+    const way = sample?.way;
+    if (!way?.bridge || sample.distance > BRIDGE.cornice + 0.6) return terrain.heightAt(x, z);
+    const ground = this.levelNetworks?.get(0);
+    if (ground && ground !== this.roadNetwork && ground.distance(x, z) < 3) return terrain.heightAt(x, z);
+    return terrain.bridgeHeightAt(x, z, wayLevel(way)) ?? terrain.heightAt(x, z);
   }
 
   /** Uses `terrain` (see terrain.js) and lays bridge decks of roads, paths and railways over it. */
   setTerrain(terrain) {
     this.terrain = terrain;
-    const bridges = [];
-    for (const way of [...(this.mapWays ?? []), ...(this.mapRailways ?? [])]) {
-      if (!way.bridge || way.points.length < 2) continue;
-      bridges.push({
-        points: way.points.map((point) => this.geoToLocal(point.lon, point.lat)),
-        halfWidth: bridgeHalfWidth(way, this.mapRailways.includes(way)) + BRIDGE.cornice,
+    terrain.setBridges([]);
+    terrain.setFills([]);
+    const fills = this.underpassFills();
+    terrain.setFills(fills);
+    const approaches = this.bridgeApproaches();
+    terrain.setFills([...fills, ...[...approaches.values()].map((approach) => approach.fill)]);
+    terrain.setBridges(this.bridgeDecks(approaches));
+    this.buildLevelNetworks();
+  }
+
+  /**
+   * Embankments to restore over underpasses. The terrain model has every bridge removed, so a
+   * road or railway that crosses a tunnel way (an underpass beneath it) sits in a pit there.
+   * Walking out from the crossing to where the ground rises back (the pit's rim, within
+   * UNDERPASS_REACH), the crown runs straight between the rims. No rim → no pit (the model
+   * already has the embankment), nothing to restore.
+   */
+  underpassFills() {
+    if (this.terrain.flat) return [];
+    const tunnels = [...(this.mapWays ?? []), ...(this.mapRailways ?? [])].filter((way) => way.tunnel && way.points.length >= 2);
+    if (!tunnels.length) return [];
+    const overs = [
+      ...(this.mapWays ?? []).map((way) => ({ way, rail: false })),
+      ...(this.mapRailways ?? []).map((way) => ({ way, rail: true })),
+    ].filter(({ way }) => !way.tunnel && !way.bridge && way.points.length >= 2);
+    const fills = [];
+    for (const tunnel of tunnels) {
+      const under = this.localFeature(tunnel).points;
+      for (const { way, rail } of overs) {
+        const points = this.localFeature(way).points;
+        const lengths = [0];
+        for (let index = 1; index < points.length; index++) {
+          lengths.push(lengths[index - 1] + Math.hypot(points[index].x - points[index - 1].x, points[index].z - points[index - 1].z));
+        }
+        const total = lengths.at(-1);
+        const pointAt = (distance) => {
+          distance = Math.max(0, Math.min(total, distance));
+          let index = 1;
+          while (index < points.length - 1 && lengths[index] < distance) index++;
+          const span = lengths[index] - lengths[index - 1] || 1;
+          const t = (distance - lengths[index - 1]) / span;
+          const a = points[index - 1];
+          const b = points[index];
+          return { x: a.x + (b.x - a.x) * t, z: a.z + (b.z - a.z) * t };
+        };
+        const heightAlong = (distance) => {
+          const point = pointAt(distance);
+          return this.terrain.heightAt(point.x, point.z);
+        };
+        for (let index = 1; index < points.length; index++) {
+          for (let k = 1; k < under.length; k++) {
+            const t = segmentCrossing(points[index - 1], points[index], under[k - 1], under[k]);
+            if (t === null) continue;
+            const at = lengths[index - 1] + (lengths[index] - lengths[index - 1]) * t;
+            const floor = heightAlong(at);
+            const rim = (direction) => {
+              for (let step = 1; step <= UNDERPASS_REACH; step++) {
+                const distance = at + direction * step;
+                if (distance < 0 || distance > total) return null;
+                if (heightAlong(distance) > floor + UNDERPASS_DEPTH) return distance + direction * 3;
+              }
+              return null;
+            };
+            const start = rim(-1);
+            const end = rim(1);
+            if (start === null || end === null) continue;
+            const from = Math.max(0, start);
+            const to = Math.min(total, end);
+            const startHeight = heightAlong(from);
+            const endHeight = heightAlong(to);
+            const fillPoints = [];
+            const heights = [];
+            const steps = Math.max(1, Math.ceil((to - from) / 2));
+            for (let step = 0; step <= steps; step++) {
+              const u = step / steps;
+              fillPoints.push(pointAt(from + (to - from) * u));
+              heights.push(startHeight + (endHeight - startHeight) * u);
+            }
+            fills.push({ points: fillPoints, heights, halfWidth: bridgeHalfWidth(way, rail) + 1, way });
+          }
+        }
+      }
+    }
+    return fills;
+  }
+
+  /**
+   * Where each bridge meets the road (or track) leading onto it. The terrain model has the
+   * bridge removed, and with it the end of the embankment: the OSM node where the bridge
+   * begins often lies on the slope down into that gap, so taking the ground there would start
+   * the deck too low, with a sharp dip where the road meets it. Instead the approach road's
+   * grade (APPROACH_FIT metres out from the end) is extended to the end: the deck starts at
+   * that height, and the approach is filled up to it (an embankment fill, like an underpass).
+   * Returns Map(node key → { height, fill }).
+   */
+  bridgeApproaches() {
+    const approaches = new Map();
+    if (this.terrain.flat) return approaches;
+    const railways = this.mapRailways ?? [];
+    const all = [...(this.mapWays ?? []), ...railways];
+    if (!all.some((way) => way.bridge)) return approaches;
+    const keyOf = (point) => `${point.lon.toFixed(7)},${point.lat.toFixed(7)}`;
+    const groundAt = new Map();
+    for (const way of all) {
+      if (way.bridge || way.tunnel || way.points.length < 2) continue;
+      way.points.forEach((point, index) => {
+        const key = keyOf(point);
+        if (!groundAt.has(key)) groundAt.set(key, []);
+        groundAt.get(key).push({ way, index });
       });
     }
-    terrain.setBridges(bridges);
+    for (const way of all) {
+      if (!way.bridge || way.points.length < 2) continue;
+      const points = this.localFeature(way).points;
+      for (const end of [0, 1]) {
+        const key = keyOf(end ? way.points.at(-1) : way.points[0]);
+        if (approaches.has(key) || !groundAt.has(key)) continue;
+        const p = end ? points.at(-1) : points[0];
+        const q = end ? points.at(-2) : points[1];
+        const inward = { x: q.x - p.x, z: q.z - p.z };
+        const inwardLength = Math.hypot(inward.x, inward.z) || 1;
+        // The ground way leaving the end most nearly straight on.
+        let best = null;
+        for (const { way: ground, index } of groundAt.get(key)) {
+          const local = this.localFeature(ground).points;
+          for (const step of [-1, 1]) {
+            if (!local[index + step]) continue;
+            const path = [];
+            for (let k = index; k >= 0 && k < local.length; k += step) path.push(local[k]);
+            const dx = path[1].x - path[0].x;
+            const dz = path[1].z - path[0].z;
+            const dot = (dx * inward.x + dz * inward.z) / ((Math.hypot(dx, dz) || 1) * inwardLength);
+            if (dot < -0.3 && (!best || dot < best.dot)) best = { dot, path, ground };
+          }
+        }
+        if (!best) continue;
+        // Points along the approach, straight on beyond its last node.
+        const { path } = best;
+        const along = (distance) => {
+          let walked = 0;
+          for (let k = 1; k < path.length; k++) {
+            const length = Math.hypot(path[k].x - path[k - 1].x, path[k].z - path[k - 1].z);
+            if (walked + length >= distance || k === path.length - 1) {
+              const t = length ? (distance - walked) / length : 0;
+              return { x: path[k - 1].x + (path[k].x - path[k - 1].x) * t, z: path[k - 1].z + (path[k].z - path[k - 1].z) * t };
+            }
+            walked += length;
+          }
+          return path[0];
+        };
+        const heightAlong = (distance) => {
+          const point = along(distance);
+          return this.terrain.heightAt(point.x, point.z);
+        };
+        // Least-squares grade of the approach beyond the end's disturbance, limited to 8 %.
+        const fit = [];
+        for (let distance = APPROACH_FIT[0]; distance <= APPROACH_FIT[1]; distance += 2) fit.push([distance, heightAlong(distance)]);
+        const meanS = fit.reduce((sum, [d]) => sum + d, 0) / fit.length;
+        const meanH = fit.reduce((sum, [, h]) => sum + h, 0) / fit.length;
+        const grade = Math.max(-0.08, Math.min(0.08,
+          fit.reduce((sum, [d, h]) => sum + (d - meanS) * (h - meanH), 0) / (fit.reduce((sum, [d]) => sum + (d - meanS) ** 2, 0) || 1)));
+        const line = (distance) => meanH + grade * (distance - meanS);
+        // The fill runs out from the end to where the ground meets the line again.
+        let reach = APPROACH_FIT[1];
+        for (let distance = 2; distance <= APPROACH_FIT[1]; distance += 1) {
+          if (Math.abs(heightAlong(distance) - line(distance)) < 0.15) {
+            reach = distance + 2;
+            break;
+          }
+        }
+        const fillPoints = [];
+        const heights = [];
+        for (let distance = 0; distance <= reach; distance += 2) {
+          fillPoints.push(along(distance));
+          heights.push(line(distance));
+        }
+        approaches.set(key, {
+          height: line(0),
+          fill: { points: fillPoints, heights, halfWidth: bridgeHalfWidth(best.ground, railways.includes(best.ground)) + 1, way: best.ground },
+        });
+      }
+    }
+    return approaches;
+  }
+
+  /**
+   * Deck profiles of all bridges. A bridge way ends on the ground where it meets a road that
+   * is not a bridge (or where it ends); where it continues as another bridge way of the chain
+   * (OSM splits long viaducts), the joint height is interpolated along the chain. Between its
+   * ends the deck runs straight, raised by a crest wherever a road, path, railway or river
+   * beneath needs clearance (lower layers first, so a bridge over a bridge clears its deck).
+   */
+  bridgeDecks(approaches = new Map()) {
+    if (this.terrain.flat) return [];
+    const railways = this.mapRailways ?? [];
+    const all = [...(this.mapWays ?? []), ...railways];
+    const keyOf = (point) => `${point.lon.toFixed(7)},${point.lat.toFixed(7)}`;
+    const groundNodes = new Set();
+    for (const way of all) {
+      if (!way.bridge) for (const point of way.points) groundNodes.add(keyOf(point));
+    }
+    const bridges = all.filter((way) => way.bridge && way.points.length >= 2).map((way) => {
+      const points = this.localFeature(way).points;
+      const lengths = [0];
+      for (let index = 1; index < points.length; index++) {
+        lengths.push(lengths[index - 1] + Math.hypot(points[index].x - points[index - 1].x, points[index].z - points[index - 1].z));
+      }
+      const nodeKeys = new Set(way.points.map(keyOf));
+      return { way, rail: railways.includes(way), layer: wayLevel(way), points, lengths, nodeKeys, ends: [keyOf(way.points[0]), keyOf(way.points.at(-1))] };
+    });
+    const nodes = new Map();
+    for (const bridge of bridges) {
+      bridge.ends.forEach((key, end) => {
+        if (!nodes.has(key)) {
+          const point = end ? bridge.points.at(-1) : bridge.points[0];
+          nodes.set(key, { links: [], height: approaches.get(key)?.height ?? this.heightAt(point.x, point.z) });
+        }
+      });
+      const length = Math.max(1, bridge.lengths.at(-1));
+      nodes.get(bridge.ends[0]).links.push({ key: bridge.ends[1], weight: 1 / length });
+      nodes.get(bridge.ends[1]).links.push({ key: bridge.ends[0], weight: 1 / length });
+    }
+    const free = [...nodes].filter(([key, node]) => !groundNodes.has(key) && node.links.length >= 2).map(([, node]) => node);
+    for (let pass = 0; pass < 200 && free.length; pass++) {
+      for (const node of free) {
+        let sum = 0;
+        let weights = 0;
+        for (const { key, weight } of node.links) {
+          sum += nodes.get(key).height * weight;
+          weights += weight;
+        }
+        node.height = sum / weights;
+      }
+    }
+    const others = [
+      ...(this.mapWays ?? []).map((way) => ({ way, kind: "road" })),
+      ...railways.map((way) => ({ way, kind: "rail" })),
+      ...(this.mapWaterways ?? []).map((way) => ({ way, kind: "water" })),
+    ].filter(({ way }) => way.points.length >= 2 && !way.tunnel);
+    const decks = [];
+    const heightsByWay = new Map();
+    const deckHeightOf = (way, x, z) => {
+      const deck = heightsByWay.get(way);
+      if (!deck) return this.heightAt(x, z);
+      let best = null;
+      for (let index = 1; index < deck.points.length; index++) {
+        const a = deck.points[index - 1];
+        const b = deck.points[index];
+        const dx = b.x - a.x;
+        const dz = b.z - a.z;
+        const lengthSquared = dx * dx + dz * dz || 1;
+        const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (z - a.z) * dz) / lengthSquared));
+        const distance = Math.hypot(x - a.x - dx * t, z - a.z - dz * t);
+        if (!best || distance < best.distance) best = { distance, height: deck.heights[index - 1] + (deck.heights[index] - deck.heights[index - 1]) * t };
+      }
+      return best.height;
+    };
+    bridges.sort((a, b) => a.layer - b.layer);
+    for (const bridge of bridges) {
+      const { way, points, lengths, layer } = bridge;
+      const slab = bridgeSlab(way, bridge.rail);
+      const box = this.localFeature(way);
+      const minimums = [];
+      for (const { way: other, kind } of others) {
+        if (other === way || (other.bridge && wayLevel(other) >= layer)) continue;
+        const otherBox = this.localFeature(other);
+        if (otherBox.maxX < box.minX || otherBox.minX > box.maxX || otherBox.maxZ < box.minZ || otherBox.minZ > box.maxZ) continue;
+        // Roads joining the bridge at its nodes pass over it, not under.
+        if (other.points.some((point) => bridge.nodeKeys.has(keyOf(point)))) continue;
+        for (let i = 1; i < points.length; i++) {
+          for (let j = 1; j < otherBox.points.length; j++) {
+            const t = segmentCrossing(points[i - 1], points[i], otherBox.points[j - 1], otherBox.points[j]);
+            if (t === null) continue;
+            const x = points[i - 1].x + (points[i].x - points[i - 1].x) * t;
+            const z = points[i - 1].z + (points[i].z - points[i - 1].z) * t;
+            const under = other.bridge ? deckHeightOf(other, x, z) : this.heightAt(x, z);
+            minimums.push({ at: lengths[i - 1] + (lengths[i] - lengths[i - 1]) * t, height: under + clearanceUnder(other, kind) + slab });
+          }
+        }
+      }
+      // The deck never dips into the ground between its ends.
+      const total = lengths.at(-1);
+      for (let index = 1; index < points.length; index++) {
+        const steps = Math.ceil((lengths[index] - lengths[index - 1]) / 2);
+        for (let k = 0; k < steps; k++) {
+          const at = lengths[index - 1] + (lengths[index] - lengths[index - 1]) * (k / steps);
+          if (at < total * 0.15 || at > total * 0.85) continue;
+          const t = k / steps;
+          const x = points[index - 1].x + (points[index].x - points[index - 1].x) * t;
+          const z = points[index - 1].z + (points[index].z - points[index - 1].z) * t;
+          minimums.push({ at, height: this.heightAt(x, z) + 0.3 });
+        }
+      }
+      // The profile is carried by points every 4 m, so a crest between two nodes survives.
+      const dense = resamplePolyline(points, 4);
+      const denseLengths = [0];
+      for (let index = 1; index < dense.length; index++) {
+        denseLengths.push(denseLengths[index - 1] + Math.hypot(dense[index].x - dense[index - 1].x, dense[index].z - dense[index - 1].z));
+      }
+      const heights = deckProfile(denseLengths, nodes.get(bridge.ends[0]).height, nodes.get(bridge.ends[1]).height, minimums, 12, deckMaxGrade(way, bridge.rail));
+      heightsByWay.set(way, { points: dense, heights });
+      // Ground under the deck stays below the slab, rising to the deck at an end on the ground.
+      const depth = slab + 0.3;
+      const denseTotal = denseLengths.at(-1);
+      const startOnGround = groundNodes.has(bridge.ends[0]);
+      const endOnGround = groundNodes.has(bridge.ends[1]);
+      const cuts = denseLengths.map((at) => depth * Math.min(1, startOnGround ? at / 6 : 1, endOnGround ? (denseTotal - at) / 6 : 1));
+      decks.push({ way, points: dense, heights, cuts, layer, halfWidth: bridgeHalfWidth(way, bridge.rail) + BRIDGE.cornice });
+    }
+    return decks;
+  }
+
+  /**
+   * Carriageways are drawn per level: the ground (tunnels are underground and not drawn) and
+   * each bridge layer, so a road and the bridge over it are separate surfaces.
+   */
+  buildLevelNetworks() {
+    if (!this.roadNetwork) return;
+    const ways = this.mapWays ?? [];
+    if (this.terrain.flat || !ways.some((way) => way.bridge || way.tunnel)) {
+      this.levelNetworks = new Map([[0, this.roadNetwork]]);
+      return;
+    }
+    const levels = new Map([[0, []]]);
+    for (const way of ways) {
+      if (way.tunnel) continue;
+      const level = wayLevel(way);
+      if (!levels.has(level)) levels.set(level, []);
+      levels.get(level).push(way);
+    }
+    this.levelNetworks = new Map([...levels].map(([level, list]) => [level, buildRoadNetwork(
+      list,
+      (lon, lat) => this.geoToLocal(lon, lat),
+      (type) => !NON_DRIVEABLE_WAY_TYPES.has(type),
+      { rank: (way) => this.roadStyle(way.type).rank }
+    )]));
   }
 
   /** Fetches terrain.json / terrain.bin beside the world data (flat when they are absent). */
@@ -1011,7 +1410,6 @@ export class GameWorld {
     // Tested against the depth of the terrain like the tiles' ground layers; writes none.
     groundMaterial.depthWrite = false;
     this.scene.add(ground);
-    if (!this.terrain.flat) this.scene.add(this.terrainDepthMesh(groundGeometry, 3, GROUND_ORDER.ground - 4));
     // With relief the tiles bring heightfields; the plane only catches a car off the map.
     this.physics?.addGround?.(this.areaSize, this.terrain.flat ? 0 : this.lowestHeight() - 30);
   }
@@ -1082,7 +1480,8 @@ export class GameWorld {
   addTileGround(rect) {
     if (this.terrain.flat) return;
     const size = rect.maxX - rect.minX;
-    const cells = Math.round(size / 8);
+    // 2 m where the 1 m model has embankments and cuttings, 8 m elsewhere.
+    const cells = Math.round(size / (this.terrain.hasDetail?.(rect) ? 2 : 8));
     const geometry = this.createTerrainGeometry(rect.minX, rect.minZ, size, cells);
     const material = new THREE.MeshStandardMaterial({ color: LAWN_TINTS.ground, ...this.textureSet("lawn"), roughness: 1 });
     material.userData.shader = "ground";
@@ -1114,15 +1513,26 @@ export class GameWorld {
    * are first split so they follow the ground between their ends; ground layers also take the
    * terrain's slope as their normal), instances by their position, other objects as a whole.
    * Modes (`userData.drape`): "terrain" follows the bare ground (land use, water, vegetation,
-   * plots: the default for ground layers up to water), "road" the ground or the deck of the
-   * bridge the road itself is on, "surface" any bridge deck (the default for the rest) and
-   * "none" stays (built at its own heights: tile ground, buildings, bridges).
+   * plots, ground-level roads: the default for ground layers up to water), "deck:<layer>" the
+   * decks of that bridge layer (bridge carriageways and paths), "surface" a deck only where it
+   * stands on a bridge (surfaceHeight: the default for the rest) and "none" stays (built at
+   * its own heights: tile ground, buildings, bridges).
    */
   drapeTile() {
     if (this.terrain.flat) return;
     const terrain = this.terrain;
     const tileKey = `${this.tileRect?.minX}:${this.tileRect?.minZ}`;
-    const roadHeight = (x, z) => this.roadNetwork?.sample(x, z)?.way?.bridge ? terrain.surfaceHeight(x, z) : terrain.heightAt(x, z);
+    const surfaceHeight = (x, z) => this.surfaceHeight(x, z);
+    const deckHeights = new Map();
+    const deckHeight = (mode) => {
+      if (!deckHeights.has(mode)) {
+        const level = Number(mode.slice(5));
+        deckHeights.set(mode, (x, z) => terrain.bridgeHeightAt(x, z, level) ?? terrain.heightAt(x, z));
+      }
+      return deckHeights.get(mode);
+    };
+    // Finer steps where the 1 m model has embankments and cuttings.
+    const detail = this.tileRect && terrain.hasDetail?.(this.tileRect);
     const done = new Set();
     const matrix = new THREE.Matrix4();
     const position = new THREE.Vector3();
@@ -1130,7 +1540,7 @@ export class GameWorld {
       const mode = object.userData.drape ??
         (object.userData.groundLayer && object.renderOrder <= GROUND_ORDER.water ? "terrain" : "surface");
       if (mode === "none") continue;
-      const heightOf = mode === "terrain" ? terrain.heightAt : mode === "road" ? roadHeight : terrain.surfaceHeight;
+      const heightOf = mode === "terrain" ? terrain.heightAt : mode.startsWith("deck:") ? deckHeight(mode) : surfaceHeight;
       object.updateMatrixWorld(true);
       const identity = object.matrixWorld.equals(IDENTITY_MATRIX);
       if (object.isInstancedMesh && identity) {
@@ -1151,7 +1561,7 @@ export class GameWorld {
         if (geometry.userData.drapedIn) geometry = geometry.clone();
         if (!geometry.boundingBox) geometry.computeBoundingBox();
         const low = geometry.boundingBox.max.y - geometry.boundingBox.min.y < 3;
-        if (object.isMesh && (object.userData.groundLayer || low)) geometry = tessellateGeometry(geometry, object.userData.groundLayer ? 6 : 4);
+        if (object.isMesh && (object.userData.groundLayer || low)) geometry = tessellateGeometry(geometry, detail ? 2 : object.userData.groundLayer ? 6 : 4);
         const positions = geometry.attributes.position;
         for (let index = 0; index < positions.count; index++) {
           positions.setY(index, positions.getY(index) + heightOf(positions.getX(index), positions.getZ(index)));
@@ -1324,14 +1734,23 @@ export class GameWorld {
       const pois = tile.pois ?? [];
       this.addTileGround(rect);
       this.addAreas(this.areasInRect(rect));
-      this.addPaths(ways);
-      const roadSurface = this.roadNetwork.extract(rect, ROAD_GRID_STEP);
-      // Roads rise onto a bridge deck only on the bridge itself, not where they pass under one.
-      this.withDrape("road", () => this.addRoadSurface(roadSurface));
-      this.asDetail(() => this.withDrape("road", () => this.addRoadKerbs(roadSurface)));
+      // Ground level (tunnels are underground and not drawn), then each bridge layer above.
+      const groundWays = ways.filter((way) => !way.bridge && !way.tunnel);
+      this.withDrape("terrain", () => this.addPaths(groundWays));
+      const roadSurface = (this.levelNetworks?.get(0) ?? this.roadNetwork).extract(rect, ROAD_GRID_STEP);
+      this.withDrape("terrain", () => this.addRoadSurface(roadSurface));
+      this.asDetail(() => this.withDrape("terrain", () => this.addRoadKerbs(roadSurface)));
       this.asDetail(() => this.addRoadsideDitches(roadSurface));
       this.asDetail(() => this.addGuidePosts(rect));
-      this.asDetail(() => this.withDrape("road", () => this.addRoadMarkings(ways, pois)));
+      this.asDetail(() => this.withDrape("terrain", () => this.addRoadMarkings(groundWays, pois)));
+      for (const [level, network] of this.levelNetworks ?? []) {
+        if (level === 0) continue;
+        const levelWays = ways.filter((way) => way.bridge && !way.tunnel && wayLevel(way) === level);
+        const mode = `deck:${level}`;
+        this.withDrape(mode, () => this.addPaths(levelWays));
+        this.withDrape(mode, () => this.addRoadSurface(network.extract(rect, ROAD_GRID_STEP)));
+        this.asDetail(() => this.withDrape(mode, () => this.addRoadMarkings(levelWays, [])));
+      }
       this.addLineFeatures(
         this.linesInRect(this.mapWaterways, rect),
         this.linesInRect(this.mapRailways, rect),
@@ -1340,7 +1759,7 @@ export class GameWorld {
         ways
       );
       this.withDrape("none", () => this.addBridges(ways, this.linesInRect(this.mapRailways, rect)));
-      this.asDetail(() => this.addGuardRails(rect));
+      this.asDetail(() => this.withDrape("terrain", () => this.addGuardRails(rect)));
       this.tilePlotHouses = [];
       this.pendingGardenTrees = [];
       // Plots, buildings and vegetation stand on the ground even beside a bridge.
@@ -1746,6 +2165,7 @@ export class GameWorld {
       (type) => !NON_DRIVEABLE_WAY_TYPES.has(type),
       { rank: (way) => this.roadStyle(way.type).rank }
     );
+    this.buildLevelNetworks();
   }
 
   addPaths(ways) {
@@ -1978,6 +2398,15 @@ export class GameWorld {
     this.scene.add(mesh);
   }
 
+  /** Whether (x, z) is on a bridge carriageway at ground height: where a road runs onto a bridge. */
+  isBridgeJoint(x, z) {
+    if (this.levelNetworks?.get(0) === this.roadNetwork) return false;
+    const sample = this.roadNetwork?.sample(x, z);
+    if (!sample?.way?.bridge || sample.distance > 0) return false;
+    const deck = this.terrain.bridgeHeightAt(x, z, wayLevel(sample.way));
+    return deck === null || Math.abs(deck - this.heightAt(x, z)) < 0.8;
+  }
+
   /** Whether the kerb line at an edge point of `way`'s carriageway gets a raised kerb. */
   hasKerb(way, outside) {
     if (!way || NO_KERB_WAY_TYPES.has(way.type) || (way.width ?? 4) > 18) return false;
@@ -2025,7 +2454,7 @@ export class GameWorld {
       const kerbed = points.map((point, index) => this.hasKerb(point.way, {
         x: point.x + normals[index].x * 1.5,
         z: point.z + normals[index].z * 1.5,
-      }));
+      }) && !this.isBridgeJoint(point.x + normals[index].x * 0.6, point.z + normals[index].z * 0.6));
       const profile = (index) => {
         const p = points[index];
         const n = normals[index];
@@ -3941,17 +4370,25 @@ export class GameWorld {
   }
 
   /**
-   * Bridges as structures, at the absolute height of their deck (terrain.js): a concrete slab
-   * under the deck whose edge shows wherever the ground falls away, a cornice along both edges
-   * carrying a steel railing (road and foot bridges) or steel plate girders (railway bridges),
-   * and abutment walls where the open span begins. The deck and its edges get a collider.
+   * Bridges as structures, at the absolute height of their deck (bridgeDecks): a concrete
+   * slab under the deck (deeper for viaducts of major roads) whose edge shows wherever the
+   * ground falls away, a cornice along both edges carrying a steel railing (road and foot
+   * bridges) or steel plate girders (railway bridges), guard rails along the carriageway of
+   * major roads, abutment walls where the open span begins and, under long spans, piers with
+   * a cap beam, set clear of the roads, railways and water beneath. The deck and its edges
+   * get a collider.
    */
   addBridges(ways, railways) {
     const concrete = [];
     const steel = [];
+    const guardRail = [];
     const collider = [];
-    const deckAt = (x, z) => this.terrain.surfaceHeight(x, z);
+    // Depth of the deck top, drawn before the painted ground layers: the paint on the deck
+    // stays visible above it, while from above it hides what lies under the deck (the slab
+    // underside, a road beneath) and from below the paint on the deck.
+    const deckDepth = [];
     const groundAt = (x, z) => this.heightAt(x, z);
+    const groundRoads = this.levelNetworks?.get(0) ?? null;
     const quad = (target, a, b, c, d) => target.push(...a, ...b, ...c, ...a, ...c, ...d);
     // Vertical box bar along consecutive samples: `bottom`/`top` relative to each deck height.
     const bar = (target, samples, offset, width, bottom, top) => {
@@ -3975,7 +4412,7 @@ export class GameWorld {
       }
       quad(target, ...corners.map(([x, z]) => [x, top, z]));
     };
-    const sampled = (points) => {
+    const sampled = (points, deckAt) => {
       const line = resamplePolyline(points, 1.5);
       return line.map((point, index) => {
         const previous = line[Math.max(0, index - 1)];
@@ -3986,14 +4423,27 @@ export class GameWorld {
     };
     for (const [list, isRail] of [[ways, false], [railways, true]]) {
       for (const way of list) {
-        if (!way.bridge || way.points.length < 2) continue;
-        const samples = sampled(way.points.map((point) => this.geoToLocal(point.lon, point.lat)));
+        if (!way.bridge || way.tunnel || way.points.length < 2) continue;
+        const level = wayLevel(way);
+        const deckAt = (x, z) => this.terrain.bridgeHeightAt(x, z, level) ?? groundAt(x, z);
+        const samples = sampled(way.points.map((point) => this.geoToLocal(point.lon, point.lat)), deckAt);
         if (samples.length < 2) continue;
         const halfWidth = bridgeHalfWidth(way, isRail);
         const outer = halfWidth + BRIDGE.cornice;
         const top = BRIDGE.corniceHeight;
+        const slab = bridgeSlab(way, isRail);
         // Slab edge and underside reach down to the slab depth, never below the ground.
-        const under = (s, offset) => Math.min(s.deck + top, Math.max(s.deck - BRIDGE.slab, groundAt(s.x + s.nx * offset, s.z + s.nz * offset)));
+        const under = (s, offset) => Math.min(s.deck + top, Math.max(s.deck - slab, groundAt(s.x + s.nx * offset, s.z + s.nz * offset)));
+        // Transition plates: where the deck ends on the ground, its collider runs on 3 m and
+        // eases into the ground heightfield, which (sampled every 2–8 m) never quite meets the
+        // deck edge: no step for the wheels.
+        for (const [end, inward] of [[samples[0], 1], [samples.at(-1), -1]]) {
+          if (Math.abs(end.deck - groundAt(end.x, end.z)) > 0.6) continue;
+          const far = { ...end, x: end.x - end.dx * inward * 3, z: end.z - end.dz * inward * 3 };
+          const farY = groundAt(far.x, far.z) - 0.05;
+          const corner = (s, offset, y) => [s.x + s.nx * offset, y, s.z + s.nz * offset];
+          quad(collider, corner(end, -outer, end.deck), corner(far, -outer, farY), corner(far, outer, farY), corner(end, outer, end.deck));
+        }
         for (let index = 1; index < samples.length; index++) {
           const [a, b] = [samples[index - 1], samples[index]];
           const at = (s, offset, y) => [s.x + s.nx * offset, y, s.z + s.nz * offset];
@@ -4004,11 +4454,14 @@ export class GameWorld {
             quad(concrete, at(a, inner, a.deck + top), at(b, inner, b.deck + top), at(b, edge, b.deck + top), at(a, edge, a.deck + top));
             quad(concrete, at(a, edge, a.deck + top), at(b, edge, b.deck + top), at(b, edge, under(b, edge)), at(a, edge, under(a, edge)));
             // Collider: deck to the railing, and the railing as a wall.
-            quad(collider, at(a, 0, a.deck + ROAD_SURFACE_Y), at(b, 0, b.deck + ROAD_SURFACE_Y), at(b, edge, b.deck + ROAD_SURFACE_Y), at(a, edge, a.deck + ROAD_SURFACE_Y));
+            // At the deck height itself, like the ground heightfield under the roads it continues.
+            quad(collider, at(a, 0, a.deck), at(b, 0, b.deck), at(b, edge, b.deck), at(a, edge, a.deck));
+            const paved = side * Math.max(0.5, halfWidth - 0.15);
+            quad(deckDepth, at(a, 0, a.deck), at(b, 0, b.deck), at(b, paved, b.deck), at(a, paved, a.deck));
             quad(collider, at(a, edge, a.deck), at(b, edge, b.deck), at(b, edge, b.deck + top + BRIDGE.railing), at(a, edge, a.deck + top + BRIDGE.railing));
           }
           // Underside, where the ground has fallen away below the slab.
-          if (Math.max(a.deck - groundAt(a.x, a.z), b.deck - groundAt(b.x, b.z)) > BRIDGE.slab) {
+          if (Math.max(a.deck - groundAt(a.x, a.z), b.deck - groundAt(b.x, b.z)) > slab) {
             for (const [from, to] of [[-outer, 0], [0, outer]]) {
               quad(concrete, at(a, from, under(a, from)), at(b, from, under(b, from)), at(b, to, under(b, to)), at(a, to, under(a, to)));
             }
@@ -4018,8 +4471,16 @@ export class GameWorld {
           const offset = side * (halfWidth + BRIDGE.cornice / 2);
           if (isRail) {
             // Plate girders (blachownice) along both sides.
-            bar(steel, samples, side * (halfWidth + 0.2), 0.2, -BRIDGE.slab + 0.1, top + 1.0);
+            bar(steel, samples, side * (halfWidth + 0.2), 0.2, -slab + 0.1, top + 1.0);
             continue;
+          }
+          if (MAJOR_BRIDGE_ROADS.has(way.type)) {
+            // Guard rail (bariera) along the carriageway edge, on posts every 2 m.
+            const rail = side * (halfWidth - 0.35);
+            bar(guardRail, samples, rail, 0.1, ROAD_SURFACE_Y + 0.45, ROAD_SURFACE_Y + 0.78);
+            samples.forEach((s, index) => {
+              if (index % 2 === 0) box(guardRail, { x: s.x + s.nx * (rail - side * 0.12), z: s.z + s.nz * (rail - side * 0.12) }, { x: s.dx, z: s.dz }, 0.1, 0.12, s.deck + ROAD_SURFACE_Y, s.deck + ROAD_SURFACE_Y + 0.75);
+            });
           }
           bar(steel, samples, offset, 0.07, top + BRIDGE.railing - 0.06, top + BRIDGE.railing);
           bar(steel, samples, offset, 0.05, top + 0.45, top + 0.5);
@@ -4035,19 +4496,62 @@ export class GameWorld {
         // Abutments (przyczółki): a wall across the bridge where the open span begins, on
         // both banks. Found along the whole way so that tiles agree.
         const feature = (isRail ? this.mapRailways : this.mapWays).find((candidate) => candidate.points.includes(way.points[0])) ?? way;
-        const whole = sampled(this.localFeature(feature).points);
-        const open = whole.map((s) => s.deck - groundAt(s.x, s.z) > BRIDGE.slab + 0.15);
+        const whole = sampled(this.localFeature(feature).points, deckAt);
+        const open = whole.map((s) => s.deck - groundAt(s.x, s.z) > slab + 0.15);
         const first = open.indexOf(true);
         const last = open.lastIndexOf(true);
         if (first < 0) continue;
+        const lowestAcross = (centre, s) => {
+          let low = Infinity;
+          for (let offset = -outer; offset <= outer + 0.01; offset += outer / 2) low = Math.min(low, groundAt(centre.x + s.nx * offset, centre.z + s.nz * offset));
+          return low;
+        };
         for (const index of new Set([first, last])) {
           const s = whole[index];
           if (!this.isInTile(s.x, s.z)) continue;
           const sign = index === first ? -1 : 1;
           const centre = { x: s.x + s.dx * sign * 0.25, z: s.z + s.dz * sign * 0.25 };
-          let low = Infinity;
-          for (const offset of [-outer, 0, outer]) low = Math.min(low, groundAt(centre.x + s.nx * offset, centre.z + s.nz * offset));
-          box(concrete, centre, { x: s.dx, z: s.dz }, 0.5, outer * 2, low - 0.3, s.deck - BRIDGE.slab + 0.05);
+          box(concrete, centre, { x: s.dx, z: s.dz }, 0.5, outer * 2, lowestAcross(centre, s) - 0.3, s.deck - slab + 0.05);
+        }
+        // Piers under spans longer than ~32 m, each moved (up to 9 m) off whatever is beneath.
+        const span = (last - first) * 1.5;
+        const bays = Math.ceil(span / 32);
+        const clearOfWays = (s) => {
+          for (let offset = -outer; offset <= outer + 0.01; offset += 1.5) {
+            const x = s.x + s.nx * offset;
+            const z = s.z + s.nz * offset;
+            if (groundRoads && groundRoads !== this.roadNetwork && groundRoads.distance(x, z) < 1.2) return false;
+            if (this.isInsideContextArea({ x, z }, WATER_AREA_KINDS)) return false;
+            if (this.nearLine(x, z, this.mapRailways, 3.5) || this.nearLine(x, z, this.mapWaterways, 2.5)) return false;
+          }
+          return true;
+        };
+        for (let bay = 1; bay < bays; bay++) {
+          const target = first + Math.round(((last - first) * bay) / bays);
+          let s = null;
+          for (const shift of [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]) {
+            const candidate = whole[target + shift];
+            if (candidate && open[target + shift] && clearOfWays(candidate)) {
+              s = candidate;
+              break;
+            }
+          }
+          if (!s || !this.isInTile(s.x, s.z)) continue;
+          const low = lowestAcross(s, s) - 0.3;
+          const capTop = s.deck - slab + 0.05;
+          const capBottom = capTop - (halfWidth > 3 ? 1 : 0.6);
+          if (capBottom - low < 1) continue;
+          box(concrete, s, { x: s.dx, z: s.dz }, halfWidth > 3 ? 1.4 : 0.8, outer * 2 - 0.4, capBottom, capTop);
+          const columns = halfWidth > 3 ? Math.max(2, Math.round((halfWidth * 2) / 6)) : 1;
+          const radius = halfWidth > 3 ? 0.55 : 0.3;
+          for (let column = 0; column < columns; column++) {
+            const offset = columns === 1 ? 0 : (((column + 0.5) / columns) * 2 - 1) * (halfWidth - 0.8);
+            const pillar = new THREE.CylinderGeometry(radius, radius, capBottom - low, 16, 1, true)
+              .translate(s.x + s.nx * offset, (capBottom + low) / 2, s.z + s.nz * offset)
+              .toNonIndexed();
+            concrete.push(...pillar.attributes.position.array);
+            pillar.dispose();
+          }
         }
       }
     }
@@ -4064,6 +4568,15 @@ export class GameWorld {
     };
     meshOf(concrete, new THREE.MeshStandardMaterial({ color: 0xb4b0a6, roughness: 0.95, side: THREE.DoubleSide }), "bridges");
     meshOf(steel, new THREE.MeshStandardMaterial({ color: 0x59636a, roughness: 0.55, metalness: 0.5, side: THREE.DoubleSide }), "bridgeRailings");
+    meshOf(guardRail, new THREE.MeshStandardMaterial({ color: 0xb4b9ba, roughness: 0.38, metalness: 0.65, side: THREE.DoubleSide }), "bridgeGuardRails");
+    if (deckDepth.length) {
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(deckDepth, 3));
+      const mesh = new THREE.Mesh(geometry, new THREE.MeshBasicMaterial({ colorWrite: false, side: THREE.DoubleSide }));
+      mesh.renderOrder = GROUND_ORDER.ground - 2;
+      mesh.name = "bridgeDeckDepth";
+      this.scene.add(mesh);
+    }
     if (collider.length) {
       this.physics?.addTrimesh?.(
         new Float32Array(collider),
@@ -4071,6 +4584,19 @@ export class GameWorld {
         { friction: 0, restitution: 0 }
       );
     }
+  }
+
+  /** Whether (x, z) lies within `distance` of any of the line `features`. */
+  nearLine(x, z, features, distance) {
+    const limit = distance * distance;
+    for (const feature of features ?? []) {
+      const box = this.localFeature(feature);
+      if (x < box.minX - distance || x > box.maxX + distance || z < box.minZ - distance || z > box.maxZ + distance) continue;
+      for (let index = 1; index < box.points.length; index++) {
+        if (distanceToSegmentSquared(x, z, box.points[index - 1], box.points[index]) < limit) return true;
+      }
+    }
+    return false;
   }
 
   /** Unit direction of `way` at its segment nearest to (x, z). */
@@ -4316,7 +4842,7 @@ export class GameWorld {
   addGuardRails(rect) {
     if (!this.roadNetwork) return;
     const ways = this.featuresNear(this.mapWays ?? [], rect, 30)
-      .filter(isDualCarriagewayCandidate)
+      .filter((way) => isDualCarriagewayCandidate(way) && !way.bridge && !way.tunnel)
       .map((way) => ({ way, points: this.localFeature(way).points }));
     const runs = findMedianRails(this.roadNetwork, ways, (way, x, z) => this.wayDirectionAt(way, x, z));
     for (const barrier of this.featuresNear(this.mapBarriers ?? [], rect, 1)) {

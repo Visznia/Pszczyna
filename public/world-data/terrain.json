@@ -2,11 +2,87 @@
   "source": "GUGiK, Numeryczny Model Terenu (NMT, PL-KRON86-NH), usługa WCS",
   "license": "Dane GUGiK udostępniane bezpłatnie (art. 40a ustawy Prawo geodezyjne i kartograficzne)",
   "cellSize": 10,
-  "x0": -15700,
-  "z0": -15500,
-  "width": 3012,
-  "height": 2676,
-  "baseHeight": 272.87,
+  "x0": -12380,
+  "z0": -3580,
+  "width": 1545,
+  "height": 616,
+  "baseHeight": 255.77,
   "scale": 0.01,
-  "file": "terrain.bin"
+  "file": "terrain.bin",
+  "detail": {
+    "cellSize": 1,
+    "file": "terrain-detail.bin",
+    "patches": [
+      {
+        "x0": -341,
+        "z0": -315,
+        "width": 578,
+        "height": 582,
+        "offset": 0
+      },
+      {
+        "x0": 229,
+        "z0": -1783,
+        "width": 237,
+        "height": 537,
+        "offset": 336396
+      },
+      {
+        "x0": -1686,
+        "z0": 632,
+        "width": 1128,
+        "height": 1162,
+        "offset": 463665
+      },
+      {
+        "x0": 1199,
+        "z0": -1809,
+        "width": 235,
+        "height": 279,
+        "offset": 1774401
+      },
+      {
+        "x0": 1490,
+        "z0": 1182,
+        "width": 177,
+        "height": 180,
+        "offset": 1839966
+      },
+      {
+        "x0": -1470,
+        "z0": 19,
+        "width": 180,
+        "height": 176,
+        "offset": 1871826
+      },
+      {
+        "x0": -1671,
+        "z0": -508,
+        "width": 791,
+        "height": 421,
+        "offset": 1903506
+      },
+      {
+        "x0": 113,
+        "z0": -688,
+        "width": 208,
+        "height": 268,
+        "offset": 2236517
+      },
+      {
+        "x0": 982,
+        "z0": 874,
+        "width": 168,
+        "height": 178,
+        "offset": 2292261
+      },
+      {
+        "x0": 1010,
+        "z0": 493,
+        "width": 177,
+        "height": 179,
+        "offset": 2322165
+      }
+    ]
+  }
 }

@@ -27,7 +27,10 @@ function createContactShadowTexture() {
 const vehicleModelUrl = new URL("../models/vehicles/yellow-cab.glb", import.meta.url).href;
 
 export class Car {
-  /** `groundHeight(x, z)` is the height of the road or ground (terrain), 0 on a flat map. */
+  /**
+   * `groundHeight(x, z, nearY)` is the height of the road or ground (terrain), 0 on a flat map;
+   * `nearY` (the car's height) picks between a bridge deck and the road beneath it.
+   */
   constructor(scene, physics, spawn, config = {}, groundHeight = () => 0) {
     this.scene = scene;
     this.physics = physics;
@@ -448,7 +451,7 @@ export class Car {
     const dx = fx / length;
     const dz = fz / length;
     const { x, z } = this.position;
-    const ground = this.groundHeight;
+    const ground = (gx, gz) => this.groundHeight(gx, gz, this.position.y);
     const slopePitch = Math.atan2(ground(x + dx * 1.4, z + dz * 1.4) - ground(x - dx * 1.4, z - dz * 1.4), 2.8);
     const slopeRoll = Math.atan2(ground(x - dz * 0.8, z + dx * 0.8) - ground(x + dz * 0.8, z - dx * 0.8), 1.6);
     this.slopePitch = THREE.MathUtils.lerp(this.slopePitch ?? slopePitch, slopePitch, 0.3);
