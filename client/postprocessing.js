@@ -17,6 +17,7 @@ export function createPostprocessing({ renderer, scene, camera }) {
   const composer = new EffectComposer(renderer, target);
   const renderPass = new RenderPass(scene, camera);
   const aoPass = new GTAOPass(scene, camera, size.x, size.y);
+  aoPass.normalMaterial.side = THREE.DoubleSide;
   aoPass.output = GTAOPass.OUTPUT.Default;
   // GTAO renders depth/normals with one opaque override material, so transparent and
   // alpha-tested meshes (car contact shadow, lamp light pools, tree impostor cards, fence

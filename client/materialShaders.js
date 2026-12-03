@@ -240,7 +240,7 @@ function facade(shader) {
   ` + replace(shader.vertexShader, "#include <begin_vertex>", /* glsl */ `
     vFacade = facade;
     vWindow = windowParams;
-    vPszY = transformed.y;
+    vPszY = uv.y;
   `);
   shader.fragmentShader = /* glsl */ `
     varying vec4 vFacade;
