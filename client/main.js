@@ -17,7 +17,11 @@ import { bakeTreeImpostors } from "./treeImpostors.js";
 import { createGrassField } from "./grassField.js";
 
 const app = document.querySelector("#app");
-const configResponse = await fetch("/config/game.json");
+// Relative to the page, so the game also runs from a subdirectory (GitHub Pages).
+const BASE_URL = new URL(import.meta.env.BASE_URL, location.href).href;
+// A build without the Express server (VITE_STATIC=1): no OSM file API, so no editor.
+const STATIC_BUILD = import.meta.env.VITE_STATIC === "1";
+const configResponse = await fetch(new URL("config/game.json", BASE_URL));
 if (!configResponse.ok) throw new Error(`Nie udało się pobrać konfiguracji gry: ${configResponse.status}`);
 const gameConfig = await configResponse.json();
 const graphicsConfig = gameConfig.graphics ?? {};
@@ -37,7 +41,7 @@ renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = graphicsConfig.exposure ?? 1.15;
 app.appendChild(renderer.domElement);
 
-setModelKtx2Loader(new KTX2Loader().setTranscoderPath(`${import.meta.env.BASE_URL}basis/`).detectSupport(renderer));
+setModelKtx2Loader(new KTX2Loader().setTranscoderPath(new URL("basis/", BASE_URL).href).detectSupport(renderer));
 
 const scene = new THREE.Scene();
 const environment = createEnvironment({ renderer, scene, config: graphicsConfig });
@@ -80,7 +84,7 @@ const setLoadingText = (text) => {
   const label = loadingElement?.querySelector("span");
   if (label) label.textContent = text;
 };
-const worldBaseUrl = "/world-data/base.json";
+const worldBaseUrl = new URL("world-data/base.json", BASE_URL).href;
 const gameWorld = new GameWorld(scene, physicsSink, gameConfig);
 await gameWorld.load(worldBaseUrl);
 // Tile materials reference the impostor atlases by name, so they must exist before streaming.
@@ -118,7 +122,8 @@ window.pszczyna = {
   gameWorld, tileStreamer, car, scene, renderer, environment, postprocessing, camera: cameraController.camera,
 };
 const spawnPicker = createSpawnPicker(app, gameWorld, car);
-const osmEditor = createOsmEditor(app);
+const osmEditor = STATIC_BUILD ? { isOpen: () => false } : createOsmEditor(app);
+if (STATIC_BUILD) document.querySelector("#osm-editor-toggle")?.remove();
 // --- settings ------------------------------------------------------------------------------
 const settings = createSettingsStore(createSettingsSchema(gameConfig), { presets: qualityPresets });
 let fpsLimit = 0;

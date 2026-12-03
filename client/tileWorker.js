@@ -33,7 +33,8 @@ async function init(message) {
   baseUrl = new URL(message.baseUrl, self.location.href);
   // The worker only ships geometry of GLB parts (the main thread owns their materials), so
   // KTX2 textures merely have to decode: uncompressed fallback, no renderer to query.
-  const ktx2Loader = new KTX2Loader().setTranscoderPath(new URL("basis/", new URL("/", self.location.href)).href);
+  // basis/ lies beside world-data/ (both from public/), wherever the game is served from.
+  const ktx2Loader = new KTX2Loader().setTranscoderPath(new URL("../basis/", baseUrl).href);
   ktx2Loader.workerConfig = {
     astcSupported: false, astcHDRSupported: false, etc1Supported: false, etc2Supported: false,
     dxtSupported: false, bptcSupported: false, pvrtcSupported: false,

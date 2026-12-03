@@ -18,6 +18,15 @@ Otwórz `http://127.0.0.1:4173`.
 Do pracy developerskiej można użyć `npm.cmd run dev`.
 Testy: `npm.cmd test`.
 
+### GitHub Pages
+
+Gra jest statyczna (dane świata to pliki z `public/`), a build ma względne ścieżki
+(`base: "./"`), więc działa także z podkatalogu, np. `https://<użytkownik>.github.io/<repo>/`.
+Workflow `.github/workflows/pages.yml` po każdym pushu na `main` uruchamia testy, buduje grę
+z `VITE_STATIC=1` i publikuje `dist`. Wystarczy w repozytorium ustawić
+Settings → Pages → Source: „GitHub Actions”. Wersja statyczna nie ma edytora plików OSM
+(potrzebuje API serwera Express).
+
 ## Konfiguracja
 
 Masa pojazdu, moc, limity prędkości, tłumienie, skręt i ustawienia kamery oraz minimapy
