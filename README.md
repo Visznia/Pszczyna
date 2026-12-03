@@ -22,7 +22,7 @@ Testy: `npm.cmd test`.
 
 Gra jest statyczna (dane świata to pliki z `public/`), a build ma względne ścieżki
 (`base: "./"`), więc działa także z podkatalogu, np. `https://<użytkownik>.github.io/<repo>/`.
-Workflow `.github/workflows/pages.yml` po każdym pushu na `main` uruchamia testy, buduje grę
+Workflow `.github/workflows/pages.yml` po każdym pushu na `graphics-overhaul` (lub `main`) uruchamia testy, buduje grę
 z `VITE_STATIC=1` i publikuje `dist`. Wystarczy w repozytorium ustawić
 Settings → Pages → Source: „GitHub Actions”. Wersja statyczna nie ma edytora plików OSM
 (potrzebuje API serwera Express).

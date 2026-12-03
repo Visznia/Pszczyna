@@ -4,7 +4,8 @@ name: GitHub Pages
 
 on:
   push:
-    branches: [main]
+    # The repository's default branch (and main, should the work move there).
+    branches: [graphics-overhaul, main]
   workflow_dispatch:
 
 permissions:
