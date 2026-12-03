@@ -1,1 +1,0 @@
-{"buildings":[],"trees":[],"pois":[{"kind":"stop","name":null,"lon":18.922679,"lat":49.9872831,"approaches":[{"dx":0.483,"dz":-0.876,"width":5.5,"oneway":false,"back":0}]},{"kind":"stop","name":null,"lon":18.9225953,"lat":49.9871853,"approaches":[{"dx":-0.484,"dz":0.875,"width":5.5,"oneway":false,"back":0}]}],"obstacles":[]}
