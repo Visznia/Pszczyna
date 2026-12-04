@@ -8,10 +8,10 @@ import {
   ROOF, SURFACE, asBuildingPart, buildingStyle, indexBuildingGeometry, roofColorFor, shadeColor, trimBuildingPart,
 } from "./buildingStyle.js";
 import { FLAT_TERRAIN, deckProfile, loadTerrain } from "./terrain.js";
-import { buildPlots, findMedianRails, gateInterval, isDualCarriagewayCandidate } from "./roadsideDetails.js";
+import { buildPlots, createPlotZoneIndex, findMedianRails, gardenPath, gateInterval, houseDoor, isDualCarriagewayCandidate } from "./roadsideDetails.js";
 
 const TREE_MODEL_URLS = {
-  oak: new URL("../models/trees/oak.glb", import.meta.url).href,
+  oak: new URL("../models/trees/tree.glb", import.meta.url).href,
   pine: new URL("../models/trees/pine.glb", import.meta.url).href,
 };
 
@@ -185,8 +185,14 @@ export function makeGroundLayer(mesh, order) {
   return mesh;
 }
 const WORLD_RENDER_CHUNK_SIZE = 512;
+// Base ground chunks: 16 × 16 cells of the 64 m grid, about 1 km (4 × 4 tiles), 512 triangles.
+const BASE_GROUND_CHUNK_CELLS = 16;
 // The terrain depth pass lies this far below the ground (deeper than any ditch).
 const TERRAIN_DEPTH_DROP = 0.8;
+// Laying geometry on the terrain (drapeTile): longest edge kept, and how far (m) the terrain
+// under an edge may stray from a straight line before it is split.
+const DRAPE_MAX_STEP = { ground: 32, solid: 16 };
+const DRAPE_TOLERANCE = { ground: 0.05, solid: 0.02 };
 
 const ROAD_SURFACES = {
   cobblestone: 0x8c877d,
@@ -223,6 +229,8 @@ const DEFAULT_SPEED_LIMITS = {
 
 /** Carriageway surface height and the grid the road field is sampled on (m). */
 const ROAD_SURFACE_Y = 0.13;
+// Kerb top and raised sidewalks above the carriageway (m): a low, 8 cm step.
+const KERB_HEIGHT = 0.08;
 // Bridge structure (m): cornice (gzyms) beyond the deck edge and its height above the deck,
 // slab depth under the deck, railing height above the cornice, posts spacing.
 const BRIDGE = { cornice: 0.45, corniceHeight: 0.22, slab: 0.75, railing: 1.05, postSpacing: 2 };
@@ -306,6 +314,12 @@ const NO_FENCE_AREA_KINDS = new Set(["park", "parking", "forest", "playground", 
 const PICKET_COLORS = [0x7a5a3c, 0x9a7b55, 0x5f4a36, 0xd9d5c8, 0x8c6f4e];
 const PANEL_COLORS = [0x3a3d40, 0x3e5643, 0x55595c, 0x2f3134];
 const FENCE_POST_COLORS = [0x8f5a44, 0xa19d94, 0x7f6f62];
+// Chain-link mesh: galvanised steel or (most garden fences) green or anthracite PVC coating.
+const FENCE_MESH_COLORS = { galvanised: 0xffffff, green: 0x3d5a3a, anthracite: 0x3a3d40 };
+// Paving of garden paths and landings (kostka): grey, red, ochre and charcoal mixes.
+const GARDEN_PAVING_COLORS = [0xc9c4ba, 0xb98f7c, 0xcdb48c, 0x8f8e8a, 0xbdb3a3];
+// How wide the strip round a house is (m) and what covers it.
+const APRON_WIDTH = 0.6;
 
 /** Parameter interval [t0, t1] of segment a→b inside a rectangle, or null. */
 function clipSegmentToRect(a, b, rect) {
@@ -365,12 +379,33 @@ const IDENTITY_MATRIX = new THREE.Matrix4();
  * attribute, so flat geometry can follow the terrain. Returns the geometry itself when nothing
  * needs splitting (or it has material groups).
  */
-export function tessellateGeometry(geometry, maxLength) {
+/**
+ * Splits triangles (longest edge first) until no edge is longer than `maxLength` (horizontal).
+ * With `heightOf`, an edge between `minLength` and `maxLength` is split only where the terrain
+ * under it strays more than `tolerance` from a straight line between its ends (flat ground
+ * keeps long triangles). The decision depends only on the edge itself, so triangles sharing an
+ * edge split it at the same points and no cracks open between them.
+ */
+export function tessellateGeometry(geometry, maxLength, { heightOf = null, minLength = 0, tolerance = 0 } = {}) {
   if (geometry.groups.length > 1) return geometry;
   const source = geometry.index ? geometry.toNonIndexed() : geometry;
   const positions = source.attributes.position.array;
   const limit = maxLength * maxLength;
-  const long = (i, j) => (positions[i * 3] - positions[j * 3]) ** 2 + (positions[i * 3 + 2] - positions[j * 3 + 2]) ** 2 > limit;
+  const minimum = minLength * minLength;
+  // Whether the edge (ax, az)–(bx, bz) has to be split.
+  const splits = (ax, az, bx, bz) => {
+    const lengthSquared = (bx - ax) ** 2 + (bz - az) ** 2;
+    if (lengthSquared > limit) return true;
+    if (!heightOf || lengthSquared <= minimum) return false;
+    const ha = heightOf(ax, az);
+    const hb = heightOf(bx, bz);
+    for (const t of [0.25, 0.5, 0.75]) {
+      const h = heightOf(ax + (bx - ax) * t, az + (bz - az) * t);
+      if (Math.abs(h - (ha + (hb - ha) * t)) > tolerance) return true;
+    }
+    return false;
+  };
+  const long = (i, j) => splits(positions[i * 3], positions[i * 3 + 2], positions[j * 3], positions[j * 3 + 2]);
   let needed = false;
   for (let index = 0; index < source.attributes.position.count && !needed; index += 3) {
     needed = long(index, index + 1) || long(index + 1, index + 2) || long(index + 2, index);
@@ -384,13 +419,16 @@ export function tessellateGeometry(geometry, maxLength) {
     return Array.from(attribute.array.subarray(index * size, index * size + size));
   });
   const mid = (a, b) => a.map((values, k) => values.map((value, c) => (value + b[k][c]) / 2));
-  const lengthSquared = (a, b) => (a[0][0] - b[0][0]) ** 2 + (a[0][2] - b[0][2]) ** 2;
+  // Squared length of an edge that has to be split, otherwise -1.
+  const splitLength = (a, b) => (splits(a[0][0], a[0][2], b[0][0], b[0][2])
+    ? (a[0][0] - b[0][0]) ** 2 + (a[0][2] - b[0][2]) ** 2
+    : -1);
   const emit = (a, b, c, depth) => {
-    const ab = lengthSquared(a, b);
-    const bc = lengthSquared(b, c);
-    const ca = lengthSquared(c, a);
+    const ab = splitLength(a, b);
+    const bc = splitLength(b, c);
+    const ca = splitLength(c, a);
     const longest = Math.max(ab, bc, ca);
-    if (longest <= limit || depth > 12) {
+    if (longest < 0 || depth > 12) {
       for (const v of [a, b, c]) v.forEach((values, k) => output[k].push(...values));
       return;
     }
@@ -496,6 +534,30 @@ export function polygonEdgeStrip(outline, width, keep = () => true) {
     if (Math.hypot(b.x - a.x, b.z - a.z) < 0.5) continue;
     if (!keep((a.x + b.x) / 2, (a.z + b.z) / 2)) continue;
     quads.push([a, b, inner[j], inner[i]]);
+  }
+  return quads;
+}
+
+/**
+ * Quads of a strip `width` wide along a polyline (garden paths); each leg runs on by half the
+ * width at its ends, so bends are covered.
+ */
+export function pathQuads(points, halfWidth) {
+  const quads = [];
+  for (let index = 1; index < points.length; index++) {
+    const a = points[index - 1];
+    const b = points[index];
+    const d = normalize2(b.x - a.x, b.z - a.z);
+    if (d.x === 0 && d.z === 0) continue;
+    const startExtra = index > 1 ? halfWidth : 0;
+    const endExtra = index < points.length - 1 ? halfWidth : 0;
+    const from = { x: a.x - d.x * startExtra, z: a.z - d.z * startExtra };
+    const to = { x: b.x + d.x * endExtra, z: b.z + d.z * endExtra };
+    const n = { x: -d.z * halfWidth, z: d.x * halfWidth };
+    quads.push([
+      { x: from.x + n.x, z: from.z + n.z }, { x: to.x + n.x, z: to.z + n.z },
+      { x: to.x - n.x, z: to.z - n.z }, { x: from.x - n.x, z: from.z - n.z },
+    ]);
   }
   return quads;
 }
@@ -1747,14 +1809,6 @@ export class GameWorld {
 
     // UVs in metres, like the area meshes, so the lawn has the same scale everywhere. With a
     // terrain model this is a coarse far-away terrain; loaded tiles lay their own finer ground.
-    const groundGeometry = this.terrain.flat
-      ? new THREE.PlaneGeometry(this.areaSize, this.areaSize).rotateX(-Math.PI / 2)
-      : this.createTerrainGeometry(-this.areaSize / 2, -this.areaSize / 2, this.areaSize, Math.round(this.areaSize / 64));
-    const groundUv = groundGeometry.attributes.uv;
-    const groundPositions = groundGeometry.attributes.position;
-    for (let index = 0; index < groundUv.count; index++) {
-      groundUv.setXY(index, groundPositions.getX(index), groundPositions.getZ(index));
-    }
     const groundMaterial = new THREE.MeshStandardMaterial({
       color: LAWN_TINTS.ground,
       ...this.textureSet("lawn"),
@@ -1762,12 +1816,6 @@ export class GameWorld {
     });
     groundMaterial.userData.shader = "ground";
     applyMaterialShader(groundMaterial);
-    const ground = new THREE.Mesh(groundGeometry, groundMaterial);
-    ground.receiveShadow = true;
-    // Drawn after the tiles' own ground and only where none of it was drawn (stencil, see
-    // TILE_GROUND_STENCIL): under loaded tiles it would be a hidden full-screen layer.
-    ground.renderOrder = GROUND_ORDER.ground + 0.5;
-    ground.name = "baseGround";
     Object.assign(groundMaterial, {
       stencilWrite: true,
       stencilRef: TILE_GROUND_STENCIL,
@@ -1778,27 +1826,141 @@ export class GameWorld {
     });
     // Tested against the depth of the terrain like the tiles' ground layers; writes none.
     groundMaterial.depthWrite = false;
-    this.scene.add(ground);
+    if (this.terrain.flat) {
+      const geometry = new THREE.PlaneGeometry(this.areaSize, this.areaSize).rotateX(-Math.PI / 2);
+      const uv = geometry.attributes.uv;
+      for (let index = 0; index < uv.count; index++) {
+        uv.setXY(index, geometry.attributes.position.getX(index), geometry.attributes.position.getZ(index));
+      }
+      this.scene.add(this.baseGroundMesh(geometry, groundMaterial));
+    } else {
+      this.addBaseGroundChunks(groundMaterial);
+    }
     // With relief the tiles bring heightfields; the plane only catches a car off the map.
     this.physics?.addGround?.(this.areaSize, this.terrain.flat ? 0 : this.lowestHeight() - 30);
   }
 
-  /**
-   * Depth-only copy of a terrain grid, `drop` metres lower, drawn before the ground layers.
-   * Ground layers write no depth (they are painted in order, without z-fighting), but test
-   * against this, so a hill hides the ground behind it; the drop keeps everything laid on
-   * the ground or slightly below it (ditches) in front of it.
-   */
-  terrainDepthMesh(geometry, drop, order) {
-    const depthGeometry = new THREE.BufferGeometry();
-    depthGeometry.setAttribute("position", geometry.attributes.position.clone());
-    depthGeometry.setIndex(geometry.index.clone());
-    depthGeometry.translate(0, -drop, 0);
-    const mesh = new THREE.Mesh(depthGeometry, new THREE.MeshBasicMaterial({ colorWrite: false }));
-    mesh.renderOrder = order;
-    mesh.userData.drape = "none";
-    mesh.name = "terrainDepth";
+  /** A piece of the coarse base ground; all pieces share one material. */
+  baseGroundMesh(geometry, material) {
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.receiveShadow = true;
+    // Drawn after the tiles' own ground and only where none of it was drawn (stencil, see
+    // TILE_GROUND_STENCIL): under loaded tiles it would be a hidden full-screen layer.
+    mesh.renderOrder = GROUND_ORDER.ground + 0.5;
+    mesh.name = "baseGround";
     return mesh;
+  }
+
+  /**
+   * The coarse terrain of the whole map (64 m grid) in square chunks of
+   * BASE_GROUND_CHUNK_CELLS × BASE_GROUND_CHUNK_CELLS cells, so the camera culls the chunks
+   * outside the view instead of transforming the whole map every frame. A chunk whose every
+   * tile has laid its own ground is hidden (setTileGroundLoaded): the stencil would reject all
+   * of it anyway. Vertices are those of one map-wide grid; normals come from the heights of
+   * the neighbouring vertices, also across chunk edges, so no seams show between chunks.
+   */
+  addBaseGroundChunks(material) {
+    const size = this.areaSize;
+    const min = -size / 2;
+    const cells = Math.round(size / 64);
+    const step = size / cells;
+    const coordinate = (index) => min + (size * index) / cells;
+    // Heights with a one-vertex ring around the grid, for the normals at the map edge.
+    const stride = cells + 3;
+    const heights = new Float32Array(stride * stride);
+    for (let row = -1; row <= cells + 1; row++) {
+      for (let column = -1; column <= cells + 1; column++) {
+        heights[(row + 1) * stride + column + 1] = this.heightAt(coordinate(column), coordinate(row));
+      }
+    }
+    const heightAtVertex = (column, row) => heights[(row + 1) * stride + column + 1];
+    const tileSize = this.tileSize;
+    const group = new THREE.Group();
+    group.name = "baseGround";
+    this.baseGroundChunksByTile = new Map();
+    this.tilesWithGround ??= new Set();
+    for (let row0 = 0; row0 < cells; row0 += BASE_GROUND_CHUNK_CELLS) {
+      for (let column0 = 0; column0 < cells; column0 += BASE_GROUND_CHUNK_CELLS) {
+        const columns = Math.min(BASE_GROUND_CHUNK_CELLS, cells - column0);
+        const rows = Math.min(BASE_GROUND_CHUNK_CELLS, cells - row0);
+        const width = columns + 1;
+        const positions = new Float32Array(width * (rows + 1) * 3);
+        const normals = new Float32Array(width * (rows + 1) * 3);
+        const uvs = new Float32Array(width * (rows + 1) * 2);
+        const normal = new THREE.Vector3();
+        for (let row = 0; row <= rows; row++) {
+          for (let column = 0; column <= columns; column++) {
+            const gridColumn = column0 + column;
+            const gridRow = row0 + row;
+            const x = coordinate(gridColumn);
+            const z = coordinate(gridRow);
+            const index = row * width + column;
+            positions.set([x, heightAtVertex(gridColumn, gridRow), z], index * 3);
+            uvs.set([x, z], index * 2);
+            normal.set(
+              (heightAtVertex(gridColumn - 1, gridRow) - heightAtVertex(gridColumn + 1, gridRow)) / (2 * step),
+              1,
+              (heightAtVertex(gridColumn, gridRow - 1) - heightAtVertex(gridColumn, gridRow + 1)) / (2 * step)
+            ).normalize();
+            normals.set([normal.x, normal.y, normal.z], index * 3);
+          }
+        }
+        const indices = [];
+        for (let row = 0; row < rows; row++) {
+          for (let column = 0; column < columns; column++) {
+            const a = row * width + column;
+            const b = a + 1;
+            const c = a + width;
+            const d = c + 1;
+            indices.push(a, c, b, b, c, d);
+          }
+        }
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+        geometry.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
+        geometry.setAttribute("uv", new THREE.BufferAttribute(uvs, 2));
+        geometry.setIndex(indices);
+        geometry.computeBoundingSphere();
+        const mesh = this.baseGroundMesh(geometry, material);
+        group.add(mesh);
+        // Every tile the chunk overlaps, even partly: all of them must bring their ground.
+        const chunk = { mesh, tiles: [] };
+        const minX = coordinate(column0);
+        const maxX = coordinate(column0 + columns);
+        const minZ = coordinate(row0);
+        const maxZ = coordinate(row0 + rows);
+        for (let tileZ = Math.floor(minZ / tileSize); tileZ < Math.ceil(maxZ / tileSize); tileZ++) {
+          for (let tileX = Math.floor(minX / tileSize); tileX < Math.ceil(maxX / tileSize); tileX++) {
+            const key = `${tileX}_${tileZ}`;
+            chunk.tiles.push(key);
+            if (!this.baseGroundChunksByTile.has(key)) this.baseGroundChunksByTile.set(key, []);
+            this.baseGroundChunksByTile.get(key).push(chunk);
+          }
+        }
+        mesh.visible = !chunk.tiles.every((key) => this.tilesWithGround.has(key));
+      }
+    }
+    this.scene.add(group);
+  }
+
+  /** Tile streamer: a tile's own ground (`tileGround`) was added or removed. */
+  /**
+   * Garden zones of a loaded tile (from the tile worker; null when it unloads). Areas whose
+   * grass changes are queued in `grassChanges` for the grass field to regrow.
+   */
+  setTilePlots(key, zones) {
+    this.plotZones ??= createPlotZoneIndex();
+    const changed = this.plotZones.set(key, zones);
+    if (changed) (this.grassChanges ??= []).push(changed);
+  }
+
+  setTileGroundLoaded(key, loaded) {
+    this.tilesWithGround ??= new Set();
+    if (loaded) this.tilesWithGround.add(key);
+    else this.tilesWithGround.delete(key);
+    for (const chunk of this.baseGroundChunksByTile?.get(key) ?? []) {
+      chunk.mesh.visible = !chunk.tiles.every((tile) => this.tilesWithGround.has(tile));
+    }
   }
 
   lowestHeight() {
@@ -1854,13 +2016,18 @@ export class GameWorld {
     const geometry = this.createTerrainGeometry(rect.minX, rect.minZ, size, cells);
     const material = new THREE.MeshStandardMaterial({ color: LAWN_TINTS.ground, ...this.textureSet("lawn"), roughness: 1 });
     material.userData.shader = "ground";
+    // The ground writes the depth the ground layers test against, as if it lay
+    // TERRAIN_DEPTH_DROP lower (ground() in materialShaders.js): layers painted on it pass, a
+    // hill still hides what lies behind it, and no depth-only copy of the grid is drawn.
+    material.userData.shaderParams = { depthDrop: TERRAIN_DEPTH_DROP };
     const mesh = new THREE.Mesh(geometry, material);
     mesh.receiveShadow = true;
     makeGroundLayer(mesh, GROUND_ORDER.ground);
+    material.depthWrite = true;
     mesh.userData.drape = "none";
     // markTileGround (main thread) makes it write the stencil the base ground tests.
     mesh.name = "tileGround";
-    this.scene.add(mesh, this.terrainDepthMesh(geometry, TERRAIN_DEPTH_DROP, GROUND_ORDER.ground - 3));
+    this.scene.add(mesh);
     // Rapier heightfield: (nrows + 1) × (ncols + 1) heights, column-major, rows along z,
     // centred on the collider; the same grid as the mesh above.
     const heights = new Float32Array((cells + 1) * (cells + 1));
@@ -1932,7 +2099,21 @@ export class GameWorld {
         if (geometry.userData.drapedIn) geometry = geometry.clone();
         if (!geometry.boundingBox) geometry.computeBoundingBox();
         const low = geometry.boundingBox.max.y - geometry.boundingBox.min.y < 3;
-        if (object.isMesh && (object.userData.groundLayer || low)) geometry = tessellateGeometry(geometry, detail ? 2 : object.userData.groundLayer ? 6 : 4);
+        if (object.isMesh && (object.userData.groundLayer || low)) {
+          if (object.userData.drapeStep) {
+            geometry = tessellateGeometry(geometry, object.userData.drapeStep);
+          } else {
+            // Split only where the terrain bends: ground layers are painted over the ground
+            // (their depth test is against a surface TERRAIN_DEPTH_DROP lower), so a few cm
+            // are invisible; low solid things (kerbs, rails, fences) follow it more closely.
+            const ground = object.userData.groundLayer;
+            geometry = tessellateGeometry(geometry, ground ? DRAPE_MAX_STEP.ground : DRAPE_MAX_STEP.solid, {
+              heightOf,
+              minLength: detail ? 2 : ground ? 6 : 4,
+              tolerance: ground ? DRAPE_TOLERANCE.ground : DRAPE_TOLERANCE.solid,
+            });
+          }
+        }
         const positions = geometry.attributes.position;
         for (let index = 0; index < positions.count; index++) {
           positions.setY(index, positions.getY(index) + heightOf(positions.getX(index), positions.getZ(index)));
@@ -2110,17 +2291,18 @@ export class GameWorld {
       this.withDrape("terrain", () => this.addPaths(groundWays));
       const roadSurface = (this.levelNetworks?.get(0) ?? this.roadNetwork).extract(rect, ROAD_GRID_STEP);
       this.withDrape("terrain", () => this.addRoadSurface(roadSurface));
-      this.asDetail(() => this.withDrape("terrain", () => this.addRoadKerbs(roadSurface)));
-      this.asDetail(() => this.addRoadsideDitches(roadSurface));
+      this.asDetail(() => this.withDrape("terrain", () => this.addRoadKerbs(roadSurface)), "near");
+      this.asDetail(() => this.withDrape("terrain", () => this.addRoadKerbs(roadSurface, { simple: true })), "far");
+      //this.asDetail(() => this.addRoadsideDitches(roadSurface));
       this.asDetail(() => this.addGuidePosts(rect));
-      this.asDetail(() => this.withDrape("terrain", () => this.addRoadMarkings(groundWays, pois)));
+      this.asDetail(() => this.withDrape("terrain", () => this.addRoadMarkings(groundWays, pois)), "near");
       for (const [level, network] of this.levelNetworks ?? []) {
         if (level === 0) continue;
         const levelWays = ways.filter((way) => way.bridge && !way.tunnel && wayLevel(way) === level);
         const mode = `deck:${level}`;
         this.withDrape(mode, () => this.addPaths(levelWays));
         this.withDrape(mode, () => this.addRoadSurface(network.extract(rect, ROAD_GRID_STEP)));
-        this.asDetail(() => this.withDrape(mode, () => this.addRoadMarkings(levelWays, [])));
+        this.asDetail(() => this.withDrape(mode, () => this.addRoadMarkings(levelWays, [])), "near");
       }
       this.addLineFeatures(
         this.linesInRect(this.mapWaterways, rect),
@@ -2132,9 +2314,10 @@ export class GameWorld {
       this.withDrape("none", () => this.addBridges(ways, this.linesInRect(this.mapRailways, rect)));
       this.asDetail(() => this.withDrape("terrain", () => this.addGuardRails(rect)));
       this.tilePlotHouses = [];
+      this.tilePlotZones = [];
       this.pendingGardenTrees = [];
       // Plots, buildings and vegetation stand on the ground even beside a bridge.
-      this.asDetail(() => this.withDrape("terrain", () => this.addPlotFences(rect)));
+      this.asDetail(() => this.withDrape("terrain", () => this.addPlotFences(rect)), "near");
       this.asDetail(() => this.withDrape("terrain", () => this.addGardens()));
       this.pendingShopSigns = [];
       // Buildings are built at their own (levelled) height.
@@ -2386,7 +2569,17 @@ export class GameWorld {
       if (!pointInPolygon(x, z, feature.points)) continue;
       top = { kind: area.kind, rank, feature };
     }
-    if (out) out.kind = top?.kind ?? null;
+    if (out) {
+      out.kind = top?.kind ?? null;
+      out.mown = false;
+    }
+    // Gardens: nothing on paving, gravel and beds, a mown lawn, a rough strip along the fence.
+    const garden = this.plotZones?.at(x, z);
+    if (garden === "bare") return -1;
+    if (garden) {
+      if (garden === "lawn" && out) out.mown = true;
+      return garden === "edge" ? 0.5 : 0;
+    }
     const rural = !top || RURAL_AREA_KINDS.has(top.kind);
     const road = this.roadDistance(x, z);
     // Kerbed town streets keep a mown strip; country roads have grass up to the asphalt.
@@ -2684,8 +2877,8 @@ export class GameWorld {
           const geometry = this.makeRoadStrip(
             visiblePath,
             width,
-            pathRun.raised ? 0.25 : pathRun.inContextArea ? 0.16 : style.y,
-            pathRun.raised ? 0.08 : 0,
+            pathRun.raised ? ROAD_SURFACE_Y + KERB_HEIGHT : pathRun.inContextArea ? 0.16 : style.y,
+            pathRun.raised ? KERB_HEIGHT : 0,
             0.6
           );
           if (geometry) geometries.get(geometryKey).parts.push(geometry);
@@ -2794,10 +2987,10 @@ export class GameWorld {
    * surface was cut from, so kerbs follow junction returns, islands and width changes exactly;
    * pieces of neighbouring tiles meet end to end on the tile border.
    */
-  addRoadKerbs(surface) {
+  addRoadKerbs(surface, { simple = false } = {}) {
     const network = this.roadNetwork;
     const width = 0.16;
-    const top = ROAD_SURFACE_Y + 0.12;
+    const top = ROAD_SURFACE_Y + KERB_HEIGHT;
     const bevel = 0.03;
     const positions = [];
     // Outward normal from the distance field: the same on both sides of a tile border.
@@ -2811,7 +3004,8 @@ export class GameWorld {
     const quad = (a, b, c, d) => positions.push(...a, ...b, ...c, ...a, ...c, ...d);
 
     for (const edge of surface.edges) {
-      let points = simplifyPolyline(edge.points, 0.02);
+      // The far kerb (only its top face) is seen from 200 m and more: a coarser outline.
+      let points = simplifyPolyline(edge.points, simple ? 0.2 : 0.02);
       if (edge.closed && points.length > 3) points = points.slice(0, -1);
       if (points.length < 2) continue;
       const count = points.length;
@@ -2833,6 +3027,7 @@ export class GameWorld {
       const profile = (index) => {
         const p = points[index];
         const n = normals[index];
+        if (simple) return [[p.x, top, p.z], [p.x + n.x * width, top, p.z + n.z * width]];
         return [
           [p.x, ROAD_SURFACE_Y - 0.02, p.z],
           [p.x, top - bevel, p.z],
@@ -2842,6 +3037,7 @@ export class GameWorld {
         ];
       };
       const cap = (ring) => {
+        if (simple) return;
         for (let k = 1; k < ring.length - 1; k++) positions.push(...ring[0], ...ring[k], ...ring[k + 1]);
       };
       const segmentCount = edge.closed ? count : count - 1;
@@ -2856,7 +3052,7 @@ export class GameWorld {
         const a = previousProfile ?? profile(index);
         if (!previousProfile) cap([...a].reverse());
         const b = profile(next);
-        for (let k = 0; k < 4; k++) quad(a[k], b[k], b[k + 1], a[k + 1]);
+        for (let k = 0; k < a.length - 1; k++) quad(a[k], b[k], b[k + 1], a[k + 1]);
         previousProfile = b;
       }
       if (previousProfile && !edge.closed) cap(previousProfile);
@@ -2872,6 +3068,8 @@ export class GameWorld {
     }));
     mesh.receiveShadow = true;
     mesh.renderOrder = 8;
+    // Far kerb: laid on the terrain every 16 m instead of every 2–4 m (drapeTile).
+    if (simple) mesh.userData.drapeStep = 16;
     this.scene.add(mesh);
   }
 
@@ -4557,7 +4755,7 @@ export class GameWorld {
         : "oak";
       const key = chunkKeyFor(tree.x, tree.z);
       if (!detailedTrees.has(key)) detailedTrees.set(key, { oak: [], pine: [] });
-      const baseScale = (treeSpecies === "pine" ? 2.05 : 1.08) * (tree.scale ?? 1);
+      const baseScale = (treeSpecies === "pine" ? 2.05 : 3.08) * (tree.scale ?? 1);
       const widthVariation = 0.9 + deterministicUnit(tree.seed + 71) * 0.2;
       dummy.position.set(tree.x, 0, tree.z);
       dummy.rotation.set(0, deterministicUnit(tree.seed + 8) * Math.PI * 2, 0);
@@ -5599,6 +5797,33 @@ export class GameWorld {
         }
       }
       const style = deterministicUnit(Math.round(fence.house.points?.[0]?.x ?? 0) * 7.13 + Math.round(fence.house.points?.[0]?.z ?? 0) * 3.71);
+      const sideStyle = deterministicUnit(style * 931.7 + 0.37);
+      const frontPicket = style < 0.55;
+      const frontColor = frontPicket
+        ? PICKET_COLORS[Math.floor(style * 97) % PICKET_COLORS.length]
+        : PANEL_COLORS[Math.floor(style * 89) % PANEL_COLORS.length];
+      const frontKey = `${frontPicket ? "fencePicket" : "fencePanel"}|${frontColor}`;
+      const frontGroup = () => {
+        if (!fronts.has(frontKey)) fronts.set(frontKey, { texture: frontPicket ? "fencePicket" : "fencePanel", color: frontColor, pieces: [] });
+        return fronts.get(frontKey);
+      };
+      // The driveway gate: one closed leaf of the front fence's infill between two stout posts.
+      if (gate) {
+        const g0 = Math.max(gate[0], inTile[0] * length);
+        const g1 = Math.min(gate[1], inTile[1] * length);
+        if (g1 - g0 > 0.3) {
+          const at = (s) => new THREE.Vector2(
+            fence.a.x + ((fence.b.x - fence.a.x) * s) / length,
+            fence.a.z + ((fence.b.z - fence.a.z) * s) / length
+          );
+          frontGroup().pieces.push({
+            points: [at(g0), at(g1)],
+            postColor: FENCE_POST_COLORS[Math.floor(style * 53) % FENCE_POST_COLORS.length],
+            gate: true,
+            ends: [g0 === gate[0], g1 === gate[1]],
+          });
+        }
+      }
       for (const [from, to] of free) {
         const s0 = Math.max(from, inTile[0] * length);
         const s1 = Math.min(to, inTile[1] * length);
@@ -5609,17 +5834,17 @@ export class GameWorld {
         );
         const points = [at(s0), at(s1)];
         if (!fence.front) {
-          sides.push({ points, height: 1.5 });
+          // Side and back fences: mostly green PVC-coated mesh, often on a concrete board.
+          sides.push({
+            points,
+            height: 1.5,
+            color: sideStyle < 0.55 ? FENCE_MESH_COLORS.green : sideStyle < 0.8 ? FENCE_MESH_COLORS.galvanised : FENCE_MESH_COLORS.anthracite,
+            plinth: deterministicUnit(sideStyle * 71.3) < 0.65 ? 0.25 : 0,
+          });
           continue;
         }
-        const picket = style < 0.55;
-        const color = picket
-          ? PICKET_COLORS[Math.floor(style * 97) % PICKET_COLORS.length]
-          : PANEL_COLORS[Math.floor(style * 89) % PANEL_COLORS.length];
         const postColor = FENCE_POST_COLORS[Math.floor(style * 53) % FENCE_POST_COLORS.length];
-        const key = `${picket ? "fencePicket" : "fencePanel"}|${color}`;
-        if (!fronts.has(key)) fronts.set(key, { texture: picket ? "fencePicket" : "fencePanel", color, pieces: [] });
-        fronts.get(key).pieces.push({ points, postColor, s0, s1, start: s0 });
+        frontGroup().pieces.push({ points, postColor, s0, s1, start: s0 });
       }
     }
     this.addFences(sides);
@@ -5627,15 +5852,23 @@ export class GameWorld {
   }
 
   /**
-   * What makes a plot a garden: a paved driveway from the gate to beside the house, and behind
-   * the house (sometimes) vegetable beds, a clothesline and a few small fruit trees. Built for
-   * houses whose centre lies in the tile; everything is seeded by the house position.
+   * What makes a plot a garden: a mown lawn, a strip of gravel or paving round the house, a
+   * landing (with steps where the floor stands above the ground) at the front door and a path
+   * from it to the paved driveway, which runs from the gate to beside the house; behind the
+   * house (sometimes) vegetable beds, a clothesline and a few small fruit trees. Built for
+   * houses whose centre lies in the tile; everything is seeded by the house position. The
+   * plot's zones are kept in `tilePlotZones`, so grass grows on the lawn only.
    */
   addGardens() {
     const driveways = [];
     const soil = [];
     const plants = [];
     const lines = [];
+    const lawns = [];
+    const aprons = { gravel: [], paving: [] };
+    const edgings = [];
+    const paving = [];
+    const steps = [];
     for (const house of this.tilePlotHouses ?? []) {
       if (!house.plot || !this.isInTile(house.cx, house.cz)) continue;
       const plot = house.plot;
@@ -5644,6 +5877,35 @@ export class GameWorld {
       const centre = { x: house.cx, z: house.cz };
       const insidePlot = (x, z, margin) => pointInPolygon(x, z, plot) && distanceToRing(x, z, plot) >= margin;
       const clearOfHouse = (x, z, margin) => !pointInPolygon(x, z, house.points) && distanceToRing(x, z, house.points) >= margin;
+      const pavingColor = GARDEN_PAVING_COLORS[Math.floor(random(30) * GARDEN_PAVING_COLORS.length)];
+
+      // Lawn over the whole plot, a little greener or drier from garden to garden.
+      lawns.push({ points: plot, tint: 0.92 + random(31) * 0.14, dry: random(32) });
+      // Round the house: washed gravel or paving behind a concrete edging, or (older houses)
+      // grass up to the wall.
+      const apronKind = random(33) < 0.55 ? "gravel" : random(33) < 0.85 ? "paving" : null;
+      const zone = {
+        plot: plot.map((p) => ({ x: p.x, z: p.z })),
+        house: house.points.map((p) => ({ x: p.x, z: p.z })),
+        apron: apronKind ? APRON_WIDTH : 0.15,
+        bare: [],
+      };
+      this.tilePlotZones?.push(zone);
+      if (apronKind) {
+        const quads = polygonEdgeStrip(house.points, -APRON_WIDTH);
+        aprons[apronKind].push(...quads.map((quad) => ({ quad, color: pavingColor })));
+        if (quads.length >= 3) edgings.push(quads.map((quad) => quad[3]));
+      }
+
+      // Front door (as addBuildings places it): a landing, and steps down to the ground.
+      const building = house.source?.building;
+      const door = building && RESIDENTIAL_KINDS.has(building.kind ?? "yes") && (building.height ?? 0) >= 4 && !building.shop
+        ? houseDoor(house.points)
+        : null;
+      if (door) {
+        const landing = this.addDoorLanding(door, house.points, steps, paving, pavingColor);
+        zone.bare.push(landing);
+      }
       // The street side: the longest plot edge cut by a road.
       let front = null;
       plot.forEach((a, index) => {
@@ -5667,6 +5929,16 @@ export class GameWorld {
       const half = 1.4;
       const corner = (s, d) => ({ x: g.x + t.x * s + n.x * d, z: g.z + t.z * s + n.z * d });
       driveways.push([corner(-half, -0.3), corner(half, -0.3), corner(half, reach), corner(-half, reach)]);
+      zone.bare.push(driveways.at(-1));
+      // Path from the landing to the driveway.
+      const path = door && gardenPath(door, { start: g, end: corner(0, reach), halfWidth: half }, house.points);
+      if (path) {
+        for (const quad of pathQuads(path, 0.5)) {
+          paving.push({ quad, color: pavingColor });
+          zone.bare.push(quad);
+        }
+        for (let d = 0; d < path.length; d++) blocked.push({ x: path[d].x, z: path[d].z, r: 1.5 });
+      }
       for (let d = 0; d <= reach; d += 2) blocked.push({ x: g.x + n.x * d, z: g.z + n.z * d, r: 2 });
 
       // Behind the house.
@@ -5682,6 +5954,7 @@ export class GameWorld {
           const corners = [[-0.6, 0], [0.6, 0], [0.6, 3.6], [-0.6, 3.6]].map(([ds, dd]) => behind(backUsed + dd, s + ds));
           if (!corners.every((p) => insidePlot(p.x, p.z, 0.6) && clearOfHouse(p.x, p.z, 1))) continue;
           soil.push(corners);
+          zone.bare.push(corners);
           placed++;
           for (let row = 0; row < 2; row++) {
             for (let along = 0; along < 6; along++) {
@@ -5727,6 +6000,128 @@ export class GameWorld {
       }
     }
     this.addGardenDetails(driveways, soil, plants, lines);
+    this.addPlotSurfaces({ lawns, aprons, edgings, paving, steps });
+  }
+
+  /**
+   * Landing in front of a door at `door` (houseDoor result): flush paving where the floor is
+   * level with the ground, otherwise a concrete block up to the threshold with steps down
+   * (risers of at most 18 cm, 30 cm treads). Pushes box geometries (absolute heights) to
+   * `steps` and a flush quad to `paving`; returns the outline the landing and steps cover.
+   */
+  addDoorLanding(door, housePoints, steps, paving, pavingColor) {
+    const width = 1.8;
+    const depth = 1.1;
+    const at = (s, d) => ({ x: door.x + door.along.x * s + door.out.x * d, z: door.z + door.along.z * s + door.out.z * d });
+    const top = this.buildingBase(housePoints) + 0.03;
+    let low = Infinity;
+    for (const [s, d] of [[-width / 2, 0], [width / 2, 0], [-width / 2, depth], [width / 2, depth]]) {
+      const p = at(s, d);
+      low = Math.min(low, this.heightAt(p.x, p.z));
+    }
+    const rise = top - low;
+    if (!Number.isFinite(rise) || rise < 0.08) {
+      const quad = [at(-width / 2, 0), at(width / 2, 0), at(width / 2, depth), at(-width / 2, depth)];
+      paving.push({ quad, color: pavingColor });
+      return quad;
+    }
+    const count = Math.max(1, Math.ceil(rise / 0.18));
+    const riser = rise / count;
+    const angle = Math.atan2(door.along.x, door.along.z);
+    const block = (from, to, height) => {
+      const centre = at(0, (from + to) / 2);
+      const bottom = low - 0.15;
+      return new THREE.BoxGeometry(to - from, height - bottom, width).rotateY(angle)
+        .translate(centre.x, (height + bottom) / 2, centre.z);
+    };
+    steps.push(block(0, depth, top));
+    for (let k = 1; k < count; k++) steps.push(block(depth + (k - 1) * 0.3, depth + k * 0.3, top - k * riser));
+    const reach = depth + (count - 1) * 0.3;
+    return [at(-width / 2, 0), at(width / 2, 0), at(width / 2, reach), at(-width / 2, reach)];
+  }
+
+  /** Ground of the gardens built by addGardens: lawns, aprons, edgings, paths and steps. */
+  addPlotSurfaces({ lawns, aprons, edgings, paving, steps }) {
+    if (lawns.length) {
+      const parts = lawns.map(({ points, tint, dry }) => {
+        const geometry = new THREE.ShapeGeometry(new THREE.Shape(points.map((p) => new THREE.Vector2(p.x, p.z))));
+        geometry.rotateX(Math.PI / 2);
+        geometry.translate(0, 0.02, 0);
+        // Mown and watered: greener than the land use around, some gardens a little drier.
+        const color = new THREE.Color(0xe2efcc).lerp(new THREE.Color(0xf2ecd2), dry * 0.6).multiplyScalar(tint);
+        const colors = new Float32Array(geometry.attributes.position.count * 3);
+        for (let i = 0; i < colors.length; i += 3) colors.set([color.r, color.g, color.b], i);
+        geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+        return geometry;
+      });
+      const geometry = mergeGeometries(parts, false);
+      for (const part of parts) part.dispose();
+      const material = new THREE.MeshStandardMaterial({ vertexColors: true, ...this.textureSet("lawn"), roughness: 1, side: THREE.DoubleSide });
+      material.userData.shader = "ground";
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.receiveShadow = true;
+      mesh.name = "gardenLawns";
+      makeGroundLayer(mesh, GROUND_ORDER.area + 2.5);
+      this.scene.add(mesh);
+    }
+    const flat = (items, name, texture, order, uvScale) => {
+      if (!items.length) return;
+      const positions = [];
+      const uvs = [];
+      const colors = [];
+      const color = new THREE.Color();
+      for (const { quad, color: hex } of items) {
+        color.setHex(hex ?? 0xffffff);
+        for (const index of [0, 2, 1, 0, 3, 2]) {
+          positions.push(quad[index].x, 0.04, quad[index].z);
+          uvs.push(quad[index].x * uvScale, quad[index].z * uvScale);
+          colors.push(color.r, color.g, color.b);
+        }
+      }
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+      geometry.setAttribute("normal", new THREE.Float32BufferAttribute(new Float32Array(positions.length).map((_, i) => (i % 3 === 1 ? 1 : 0)), 3));
+      geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
+      geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+      const material = new THREE.MeshStandardMaterial({ vertexColors: true, ...this.textureSet(texture), roughness: 1, side: THREE.DoubleSide });
+      material.userData.shader = "wet";
+      const mesh = new THREE.Mesh(geometry, material);
+      mesh.receiveShadow = true;
+      mesh.name = name;
+      makeGroundLayer(mesh, order);
+      this.scene.add(mesh);
+    };
+    flat(aprons.gravel.map(({ quad }) => ({ quad, color: 0xd6d2c8 })), "gardenGravel", "gravel", GROUND_ORDER.sport + 2, 1);
+    flat([...aprons.paving, ...paving], "gardenPaving", "paving", GROUND_ORDER.sport + 0.5, 1 / 3);
+    if (edgings.length) {
+      // Concrete edging (obrzeże) round the apron, 6 cm wide and 5 cm proud of the ground.
+      const strips = [];
+      for (const ring of edgings) {
+        const points = [...ring, ring[0]].map((p) => new THREE.Vector2(p.x, p.z));
+        const strip = this.makeRoadStrip(points, 0.06, 0.05, 0.05, 0);
+        if (strip) strips.push(strip);
+      }
+      if (strips.length) {
+        const geometry = mergeGeometries(strips, false);
+        for (const strip of strips) strip.dispose();
+        const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: 0xaaa69c, roughness: 0.9 }));
+        mesh.receiveShadow = true;
+        mesh.name = "gardenEdgings";
+        this.scene.add(mesh);
+      }
+    }
+    if (steps.length) {
+      const geometry = mergeGeometries(steps.map((box) => {
+        box.deleteAttribute("uv");
+        return box.toNonIndexed();
+      }), false);
+      const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: 0xb4b0a6, roughness: 0.85 }));
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.name = "doorSteps";
+      mesh.userData.drape = "none";
+      this.scene.add(mesh);
+    }
   }
 
   addGardenDetails(driveways, soil, plants, lines) {
@@ -5824,9 +6219,20 @@ export class GameWorld {
     const posts = new Map();
     const plinthHeight = 0.3;
     const infillHeight = 1.05;
+    const gatePosts = [];
     for (const group of groups) {
       const panels = [];
-      for (const { points, postColor } of group.pieces) {
+      for (const { points, postColor, gate, ends } of group.pieces) {
+        if (gate) {
+          // A gate leaf: the infill from just above the ground to the fence top, in a frame.
+          const leaf = this.makeFenceGeometry(points, plinthHeight + infillHeight - 0.12, { base: 0.06, normalizedV: true });
+          if (leaf) panels.push(leaf);
+          const angle = Math.atan2(points[1].x - points[0].x, points[1].y - points[0].y);
+          points.forEach((point, index) => {
+            if (ends[index]) gatePosts.push({ x: point.x, z: point.y, color: postColor, angle });
+          });
+          continue;
+        }
         const plinth = this.makeRoadStrip(points, 0.2, plinthHeight, plinthHeight, 0);
         if (plinth) plinths.push(plinth);
         const panel = this.makeFenceGeometry(points, infillHeight, { base: plinthHeight, normalizedV: true });
@@ -5843,14 +6249,16 @@ export class GameWorld {
       if (!panels.length) continue;
       const geometry = mergeGeometries(panels, false);
       for (const panel of panels) panel.dispose();
-      const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+      const material = new THREE.MeshStandardMaterial({
         color: group.color,
         map: this.textures[group.texture],
         alphaTest: 0.5,
         side: THREE.DoubleSide,
         roughness: group.texture === "fencePanel" ? 0.5 : 0.85,
         metalness: group.texture === "fencePanel" ? 0.4 : 0,
-      }));
+      });
+      material.userData.shader = "fence";
+      const mesh = new THREE.Mesh(geometry, material);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       this.scene.add(mesh);
@@ -5864,12 +6272,18 @@ export class GameWorld {
       this.scene.add(mesh);
     }
     const postGeometry = new THREE.BoxGeometry(0.26, plinthHeight + infillHeight + 0.1, 0.26).translate(0, (plinthHeight + infillHeight + 0.1) / 2, 0);
+    // Gate posts: stouter masonry piers with a cap.
+    for (const { x, z, color, angle } of gatePosts) {
+      if (!posts.has(color)) posts.set(color, []);
+      posts.get(color).push({ x, z, angle, scale: 1.45 });
+    }
     for (const [color, list] of posts) {
       const mesh = new THREE.InstancedMesh(postGeometry, new THREE.MeshStandardMaterial({ color, roughness: 0.85 }), list.length);
       const dummy = new THREE.Object3D();
-      list.forEach(({ x, z, angle }, index) => {
+      list.forEach(({ x, z, angle, scale = 1 }, index) => {
         dummy.position.set(x, 0, z);
         dummy.rotation.set(0, angle, 0);
+        dummy.scale.set(scale, scale > 1 ? 1.12 : 1, scale);
         dummy.updateMatrix();
         mesh.setMatrixAt(index, dummy.matrix);
       });
@@ -5924,50 +6338,100 @@ export class GameWorld {
     this.scene.add(mesh);
   }
 
-  /** Fences: alpha-tested chain-link panels between galvanised posts. */
+  /**
+   * Fences: alpha-tested chain-link panels between steel posts, with a top rail and a tension
+   * wire at the bottom. `color` picks the mesh coating (galvanised or green PVC), `plinth` (m)
+   * stands the mesh on a concrete board (podmurówka).
+   */
   addFences(fences) {
-    const panels = [];
-    const posts = [];
-    for (const { points, height } of fences) {
-      const geometry = this.makeFenceGeometry(points, height);
-      if (geometry) panels.push(geometry);
+    const panels = new Map();
+    const posts = new Map();
+    const rails = new Map();
+    const plinths = [];
+    for (const { points, height, color = FENCE_MESH_COLORS.galvanised, plinth = 0 } of fences) {
+      const geometry = this.makeFenceGeometry(points, height - plinth, { base: plinth });
+      if (geometry) {
+        if (!panels.has(color)) panels.set(color, []);
+        panels.get(color).push(geometry);
+      }
+      if (plinth > 0) {
+        const board = this.makeRoadStrip(points, 0.06, plinth, plinth, 0);
+        if (board) plinths.push(board);
+      }
+      if (!posts.has(color)) posts.set(color, []);
+      if (!rails.has(color)) rails.set(color, []);
       for (let index = 1; index < points.length; index++) {
         const a = points[index - 1];
         const b = points[index];
-        const steps = Math.max(1, Math.ceil(a.distanceTo(b) / 2.5));
+        const length = a.distanceTo(b);
+        if (length < 0.05) continue;
+        const angle = Math.atan2(b.x - a.x, b.y - a.y);
+        // Top rail and bottom tension wire: thin boxes along the whole run.
+        for (const [y, thickness] of [[height - 0.02, 0.034], [plinth + 0.06, 0.008]]) {
+          rails.get(color).push(new THREE.BoxGeometry(thickness, thickness, length).rotateY(angle)
+            .translate((a.x + b.x) / 2, y, (a.y + b.y) / 2));
+        }
+        const steps = Math.max(1, Math.ceil(length / 2.5));
         for (let step = index === 1 ? 0 : 1; step <= steps; step++) {
           const t = step / steps;
           const x = a.x + (b.x - a.x) * t;
           const z = a.y + (b.y - a.y) * t;
-          if (this.isInTile(x, z)) posts.push({ x, z, height });
+          if (this.isInTile(x, z)) posts.get(color).push({ x, z, height });
         }
       }
     }
-    if (panels.length) {
-      const geometry = mergeGeometries(panels, false);
-      for (const panel of panels) panel.dispose();
-      const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+    const steel = (color) => new THREE.MeshStandardMaterial({
+      color: color === FENCE_MESH_COLORS.galvanised ? 0x8d9290 : color,
+      roughness: color === FENCE_MESH_COLORS.galvanised ? 0.4 : 0.6,
+      metalness: color === FENCE_MESH_COLORS.galvanised ? 0.6 : 0.1,
+    });
+    for (const [color, list] of panels) {
+      const geometry = mergeGeometries(list, false);
+      for (const panel of list) panel.dispose();
+      const coated = color !== FENCE_MESH_COLORS.galvanised;
+      const material = new THREE.MeshStandardMaterial({
+        color: coated ? color : 0xffffff,
         map: this.textures.fence,
         alphaTest: 0.5,
         side: THREE.DoubleSide,
-        roughness: 0.45,
-        metalness: 0.5,
-      }));
+        roughness: coated ? 0.6 : 0.45,
+        metalness: coated ? 0.1 : 0.5,
+      });
+      material.userData.shader = "fence";
+      const mesh = new THREE.Mesh(geometry, material);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       mesh.userData.detail = true;
       this.scene.add(mesh);
     }
-    if (posts.length) {
+    for (const [color, list] of rails) {
+      if (!list.length) continue;
+      for (const rail of list) rail.deleteAttribute("uv");
+      const mesh = new THREE.Mesh(mergeGeometries(list.map((rail) => rail.toNonIndexed()), false), steel(color));
+      mesh.castShadow = true;
+      mesh.userData.detail = true;
+      this.scene.add(mesh);
+    }
+    if (plinths.length) {
+      const geometry = mergeGeometries(plinths, false);
+      for (const board of plinths) board.dispose();
+      const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: 0xa6a299, roughness: 0.9, side: THREE.DoubleSide }));
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData.detail = true;
+      this.scene.add(mesh);
+    }
+    for (const [color, list] of posts) {
+      if (!list.length) continue;
       const mesh = new THREE.InstancedMesh(
-        new THREE.CylinderGeometry(0.03, 0.03, 1, 6).translate(0, 0.5, 0),
-        new THREE.MeshStandardMaterial({ color: 0x8d9290, roughness: 0.4, metalness: 0.6 }),
-        posts.length
+        new THREE.CylinderGeometry(0.024, 0.024, 1, 6).translate(0, 0.5, 0),
+        steel(color),
+        list.length
       );
       const dummy = new THREE.Object3D();
-      posts.forEach(({ x, z, height }, index) => {
+      list.forEach(({ x, z, height }, index) => {
         dummy.position.set(x, 0, z);
-        dummy.scale.set(1, height + 0.05, 1);
+        dummy.scale.set(1.0, height + 0.05, 1.0);
         dummy.updateMatrix();
         mesh.setMatrixAt(index, dummy.matrix);
       });
@@ -6673,13 +7137,18 @@ export class GameWorld {
     return geometry;
   }
 
-  /** Runs `build` and flags every mesh it adds as a near-distance detail (tile LOD). */
-  asDetail(build) {
+  /**
+   * Runs `build` and flags every mesh it adds as a near-distance detail (tile LOD). `tier`
+   * "near" hides it sooner, "far" shows it only where the "near" details are hidden
+   * (tileStreamer.js).
+   */
+  asDetail(build, tier = null) {
     const before = this.scene.children.length;
     const mark = () => {
       for (const child of this.scene.children.slice(before)) {
         child.traverse((object) => {
           object.userData.detail = true;
+          if (tier) object.userData.detailTier = tier;
         });
       }
     };

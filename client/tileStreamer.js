@@ -6,6 +6,10 @@ const MAX_IN_FLIGHT = 2;
 // furniture, small props, fences and lawn tufts are hidden. Hysteresis avoids flicker at the edge.
 const DETAIL_HIDE_DISTANCE = 460;
 const DETAIL_SHOW_DISTANCE = 400;
+// Second, nearer step for the finest details (detailTier "near": full kerbs, road markings,
+// plot fences). Between the two steps "far" details stand in for them (a flat kerb top).
+const NEAR_DETAIL_HIDE_DISTANCE = 230;
+const NEAR_DETAIL_SHOW_DISTANCE = 200;
 
 /**
  * Loads 256 m tiles around the player from the tile worker and unloads distant ones.
@@ -71,16 +75,23 @@ export function createTileStreamer({ scene, world, physics, minimap, baseUrl, ga
         return;
       }
       scene.add(group);
+      let hasGround = false;
       group.traverse((object) => {
         if (object.userData.treeBatch) world.registerTreeBatch(object);
-        if (object.name === "tileGround") markTileGround(object.material);
+        if (object.name === "tileGround") {
+          markTileGround(object.material);
+          hasGround = true;
+        }
       });
+      // The base ground chunks this tile completes are hidden (see addBaseGroundChunks).
+      if (hasGround) world.setTileGroundLoaded?.(key, true);
       const colliders = message.colliders.map((collider) => collider.kind === "heightfield"
         ? physics.addHeightfield(collider)
         : physics.addTrimesh(collider.positions, collider.indices, collider)
       );
       minimap?.addBuildings?.(key, message.footprints);
-      const entry = { group, colliders };
+      world.setTilePlots?.(key, message.plots);
+      const entry = { group, colliders, hasGround };
       loaded.set(key, entry);
       updateDetailLevel(key, entry);
       onTileLoaded?.(key, message.buildMs);
@@ -112,9 +123,15 @@ export function createTileStreamer({ scene, world, physics, minimap, baseUrl, ga
     const distance = nearestDistance(key);
     const visible = entry.detailVisible ?? true;
     const next = visible ? distance < DETAIL_HIDE_DISTANCE : distance < DETAIL_SHOW_DISTANCE;
-    if (next === visible && entry.detailVisible !== undefined) return;
+    const nearVisible = entry.nearDetailVisible ?? true;
+    const nextNear = next && (nearVisible ? distance < NEAR_DETAIL_HIDE_DISTANCE : distance < NEAR_DETAIL_SHOW_DISTANCE);
+    if (next === visible && nextNear === nearVisible && entry.detailVisible !== undefined) return;
     entry.detailVisible = next;
-    for (const object of entry.group.userData.detailObjects ?? []) object.visible = next;
+    entry.nearDetailVisible = nextNear;
+    for (const object of entry.group.userData.detailObjects ?? []) {
+      const tier = object.userData.detailTier;
+      object.visible = tier === "near" ? nextNear : tier === "far" ? next && !nextNear : next;
+    }
   }
 
   function pump() {
@@ -139,6 +156,8 @@ export function createTileStreamer({ scene, world, physics, minimap, baseUrl, ga
     if (!entry || entry.loading) return;
     loaded.delete(key);
     if (!entry.group) return;
+    if (entry.hasGround) world.setTileGroundLoaded?.(key, false);
+    world.setTilePlots?.(key, null);
     scene.remove(entry.group);
     entry.group.traverse((object) => {
       if (object.userData.treeBatch) world.unregisterTreeBatch(object);
@@ -205,8 +224,12 @@ export function createTileStreamer({ scene, world, physics, minimap, baseUrl, ga
       let built = 0;
       for (const entry of loaded.values()) if (!entry.loading) built++;
       let detailed = 0;
-      for (const entry of loaded.values()) if (entry.group && entry.detailVisible) detailed++;
-      return { loaded: built, inFlight, wanted: wanted.size, detailed };
+      let nearDetailed = 0;
+      for (const entry of loaded.values()) {
+        if (entry.group && entry.detailVisible) detailed++;
+        if (entry.group && entry.nearDetailVisible) nearDetailed++;
+      }
+      return { loaded: built, inFlight, wanted: wanted.size, detailed, nearDetailed };
     },
   };
 }

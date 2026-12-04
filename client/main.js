@@ -5,7 +5,7 @@ import { KTX2Loader } from "three/addons/loaders/KTX2Loader.js";
 import { GameWorld, setModelKtx2Loader } from "./world.js";
 import { createTileStreamer } from "./tileStreamer.js";
 import { Car, GROUND_COLLISION_GROUPS } from "./car.js";
-import { CAMERA_MODES, FollowCamera } from "./camera.js";
+import { CAMERA_MODES, FollowCamera, FreeCamera } from "./camera.js";
 import { createHud } from "./hud.js";
 import { createMinimap } from "./minimap.js";
 import { createSpawnPicker, getSavedSpawn } from "./spawnPicker.js";
@@ -36,7 +36,9 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+// PCF: filtered shadows whose edge width is the light's shadow.radius ("Miękkość cieni").
+// PCFSoftShadowMap is deprecated in three r182 and falls back to unfiltered BASIC shadows.
+renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = graphicsConfig.exposure ?? 1.15;
@@ -85,6 +87,25 @@ const setLoadingText = (text) => {
   const label = loadingElement?.querySelector("span");
   if (label) label.textContent = text;
 };
+// Driving or a free camera: chosen on the loading screen while the world loads behind it.
+const modeChoice = new Promise((resolve) => {
+  const buttons = [...(loadingElement?.querySelectorAll(".mode-choice button") ?? [])];
+  if (!buttons.length) {
+    resolve("drive");
+    return;
+  }
+  const choose = (mode) => {
+    for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
+    removeEventListener("keydown", onKey);
+    resolve(mode);
+  };
+  const onKey = (event) => {
+    if (event.code === "Digit1" || event.code === "Numpad1") choose("drive");
+    else if (event.code === "Digit2" || event.code === "Numpad2") choose("free");
+  };
+  addEventListener("keydown", onKey);
+  for (const button of buttons) button.addEventListener("click", () => choose(button.dataset.mode), { once: true });
+});
 const worldBaseUrl = new URL("world-data/base.json", BASE_URL).href;
 const gameWorld = new GameWorld(scene, physicsSink, gameConfig);
 await gameWorld.load(worldBaseUrl);
@@ -116,9 +137,31 @@ const car = new Car(scene, worldPhysics, spawn, gameConfig.car, (x, z, nearY) =>
 await Promise.all([car.modelReady, startupTiles]);
 clearInterval(startupProgress);
 console.info(`Start: ${Math.round(performance.now())} ms, kafelki: ${tileStreamer.stats().loaded}`);
+setLoadingText("Wybierz tryb, aby zacząć");
+const startMode = await modeChoice;
 loadingElement?.classList.add("hidden");
 const cameraController = new FollowCamera(renderer.domElement, car.object, gameConfig.camera);
 cameraController.groundHeight = (x, z) => gameWorld.heightAt(x, z);
+// Settles the chase camera behind the car at once (a free camera starts from that view too);
+// the car's model only takes its place on the first sync.
+car.sync(1);
+cameraController.update(10);
+const freeCamera = new FreeCamera(renderer.domElement, cameraController.camera);
+freeCamera.groundHeight = (x, z) => gameWorld.heightAt(x, z);
+const statusElement = document.querySelector("#status");
+const DRIVE_HELP = statusElement?.textContent ?? "";
+const FREE_HELP = "WASD — ruch · kliknij i ruszaj myszą — rozglądanie · Spacja/E — w górę · Q/C — w dół · Shift — szybciej · scroll — prędkość · F — jazda";
+let freeMode = false;
+function setMode(mode) {
+  freeMode = mode === "free";
+  cameraController.paused = freeMode;
+  if (freeMode) freeCamera.enable();
+  else freeCamera.disable();
+  car.keys.clear();
+  document.body.classList.toggle("free-camera", freeMode);
+  if (statusElement) statusElement.textContent = freeMode ? FREE_HELP : `${DRIVE_HELP} · F — wolna kamera`;
+}
+setMode(startMode);
 // Handy from DevTools: pszczyna.tileStreamer.stats(), pszczyna.car.position …
 const postprocessing = createPostprocessing({ renderer, scene, camera: cameraController.camera });
 const grassField = createGrassField(scene, gameWorld);
@@ -190,6 +233,8 @@ function applyDriving() {
     steeringReturn: settings.get("steeringReturn"),
     handbrakeSlide: settings.get("handbrakeSlide"),
     stability: settings.get("stabilityAssist"),
+    countersteer: settings.get("countersteerAssist"),
+    driveBias: settings.get("driveBias"),
     speedLimit: settings.get("speedLimiter"),
     bodyMotion: settings.get("bodyMotion"),
   });
@@ -244,7 +289,7 @@ const SETTING_APPLIERS = {
   minimapRange: () => minimap.setOptions({ range: settings.get("minimapRange") }),
   minimapRotate: () => minimap.setOptions({ rotate: settings.get("minimapRotate") }),
 };
-for (const key of ["enginePower", "tireGrip", "brakeStrength", "steeringSpeed", "steeringReturn", "handbrakeSlide", "stabilityAssist", "speedLimiter", "bodyMotion"]) {
+for (const key of ["enginePower", "tireGrip", "brakeStrength", "steeringSpeed", "steeringReturn", "handbrakeSlide", "countersteerAssist", "driveBias", "stabilityAssist", "speedLimiter", "bodyMotion"]) {
   SETTING_APPLIERS[key] = applyDriving;
 }
 for (const key of ["showHud", "showSpeedometer", "showSpeedLimit", "showFps", "showMinimap", "showLocation", "showControls", "uiScale"]) {
@@ -267,7 +312,9 @@ addEventListener("keydown", (event) => {
   const target = event.target;
   if (event.repeat || (target instanceof HTMLElement &&
     (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)))) return;
-  if (event.code === "KeyC") {
+  if (event.code === "KeyF") {
+    setMode(freeMode ? "drive" : "free");
+  } else if (event.code === "KeyC" && !freeMode) {
     const modes = CAMERA_MODES;
     settings.set("cameraMode", modes[(modes.indexOf(settings.get("cameraMode")) + 1) % modes.length]);
   } else if (event.code === "KeyH") {
@@ -303,6 +350,8 @@ function animate(now = performance.now()) {
     physicsAccumulator = 0;
   } else {
     physicsAccumulator += dt;
+    // With the free camera the car stands still (the flying keys must not drive it).
+    if (freeMode) car.keys.clear();
     while (physicsAccumulator >= physicsStep) {
       car.savePreviousState();
       car.update(physicsStep);
@@ -311,13 +360,16 @@ function animate(now = performance.now()) {
     }
   }
   car.sync(physicsAccumulator / physicsStep);
-  environment.update(dt, car.position, cameraController.camera);
+  if (freeMode) freeCamera.update(dt);
+  else cameraController.update(dt);
+  // The world streams, shadows and grass grow around whatever is watched: the car or the camera.
+  const focus = freeMode ? cameraController.camera.position : car.position;
+  environment.update(dt, focus, cameraController.camera);
   // Every frame: refreshing every other frame made the car's shadow lag and jump behind it.
   sun.shadow.needsUpdate = true;
-  cameraController.update(dt);
 
-  tileStreamer.update(car.position, cameraController.camera.far);
-  grassField.update(car.position);
+  tileStreamer.update(focus, cameraController.camera.far);
+  grassField.update(focus);
   car.setLights(Math.min(1, environment.night + (environment.weather === "clear" ? 0 : 0.25)));
   postprocessing.setNight(environment.night);
   environmentUiTime += dt;
@@ -325,11 +377,11 @@ function animate(now = performance.now()) {
     environmentUiTime = 0;
     settings.set("hours", Math.round(environment.hours * 4) / 4, "flow");
   }
-  minimap.update(car.position, car.object);
+  minimap.update(focus, freeMode ? freeCamera.heading : car.object);
   const telemetry = car.getTelemetry();
   hud.update(telemetry);
   const speedRatio = THREE.MathUtils.clamp(telemetry.speedKmh / 125, 0, 1);
-  const targetFieldOfView = baseFieldOfView + speedRatio * speedFov;
+  const targetFieldOfView = baseFieldOfView + (freeMode ? 0 : speedRatio * speedFov);
   cameraController.camera.fov = THREE.MathUtils.lerp(
     cameraController.camera.fov,
     targetFieldOfView,
@@ -338,13 +390,13 @@ function animate(now = performance.now()) {
   cameraController.camera.updateProjectionMatrix();
   locationUpdateTime += dt;
   if (locationUpdateTime >= 1) {
-    const location = gameWorld.getLocationInfo(car.position.x, car.position.z);
+    const location = gameWorld.getLocationInfo(focus.x, focus.z);
     hud.setLocation(location);
     hud.setSpeedLimit(location.speedLimit);
     locationUpdateTime = 0;
   }
   cameraController.camera.updateMatrixWorld();
-  treeSystem.update(cameraController.camera, car.position, dt);
+  treeSystem.update(cameraController.camera, focus, dt);
   postprocessing.render(dt);
 
   fpsFrames++;

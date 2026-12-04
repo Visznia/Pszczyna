@@ -124,6 +124,7 @@ export function serializeScene(root) {
       frustumCulled: object.frustumCulled,
       treeBatch: object.userData.treeBatch ?? null,
       detail: object.userData.detail ?? false,
+      detailTier: object.userData.detailTier ?? null,
     };
     if (object.isInstancedMesh) {
       // Copy only the used instances, so trees thinned in the worker are not shipped.
@@ -251,6 +252,7 @@ export function createSceneDeserializer({ textures, resolveShared }) {
       if (entry.treeBatch) object.userData.treeBatch = entry.treeBatch;
       if (entry.detail) {
         object.userData.detail = true;
+        if (entry.detailTier) object.userData.detailTier = entry.detailTier;
         group.userData.detailObjects.push(object);
       }
       group.add(object);

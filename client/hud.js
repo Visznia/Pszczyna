@@ -1,6 +1,13 @@
 export function createHud(app) {
   app.insertAdjacentHTML("beforeend", `
-    <div id="loading"><div class="loader-card"><strong>Pszczyna Drive 3D</strong><span>Ładowanie rzeczywistego fragmentu miasta...</span></div></div>
+    <div id="loading"><div class="loader-card">
+      <strong>Pszczyna Drive 3D</strong><span>Ładowanie rzeczywistego fragmentu miasta...</span>
+      <div class="mode-choice" role="group" aria-label="Tryb gry">
+        <button type="button" data-mode="drive"><b>Jazda samochodem</b><small>Klawisz 1</small></button>
+        <button type="button" data-mode="free"><b>Wolna kamera</b><small>Klawisz 2</small></button>
+      </div>
+      <p class="mode-hint">Tryb można później zmienić klawiszem F.</p>
+    </div></div>
     <div id="status">W/S — jazda · A/D — skręt · Spacja — ręczny · R — reset · C — widok · H — interfejs · scroll — kamera</div>
     <button id="graphics-settings-toggle" type="button" aria-expanded="false" aria-controls="graphics-settings">Ustawienia</button>
     <section id="graphics-settings" aria-label="Ustawienia">

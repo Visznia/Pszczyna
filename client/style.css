@@ -538,6 +538,26 @@ body.hud-hidden #graphics-settings-toggle:not([aria-expanded="true"]) { display:
 #loading.hidden { opacity: 0; pointer-events: none; }
 .loader-card { text-align: center; }
 .loader-card strong { display: block; font-size: 24px; margin-bottom: 8px; }
+.mode-choice { display: flex; gap: 14px; justify-content: center; margin-top: 26px; }
+.mode-choice button {
+  display: grid;
+  gap: 4px;
+  min-width: 190px;
+  padding: 16px 20px;
+  border: 1px solid rgba(255,255,255,.16);
+  border-radius: 12px;
+  color: #eef6ff;
+  background: #1b2a37;
+  font: inherit;
+  cursor: pointer;
+  transition: background .15s, border-color .15s;
+}
+.mode-choice button b { font-size: 16px; }
+.mode-choice button small { color: #9fb2c4; font-size: 12px; }
+.mode-choice button:hover { background: #26394a; border-color: rgba(133,184,228,.6); }
+.mode-choice button[aria-pressed="true"] { background: #28664d; border-color: #6fd1a6; }
+.mode-hint { margin: 14px 0 0; color: #9fb2c4; font-size: 12px; }
+body.free-camera #hud { display: none; }
 
 #attribution {
   position: fixed;

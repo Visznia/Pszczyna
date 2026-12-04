@@ -14,9 +14,14 @@ import { SMAAPass } from "three/addons/postprocessing/SMAAPass.js";
  * GTAO draws its own normal/depth pass of the scene. It uses a copy of the camera with a short
  * far plane: the AO radius is well under a pixel beyond it, so far geometry would cost a whole
  * second scene pass for nothing, and the shorter depth range is more precise near the car.
+ *
+ * GTAO runs at half resolution (its G-buffer, AO and denoise targets): AO is soft and low
+ * frequency, and on an integrated GPU the full-resolution pass cost as much as a third of the
+ * frame. The final blend samples the half-size result with linear filtering.
  */
-const AO_FAR = 320;
+const AO_FAR = 150;
 const AO_MIN_PIXELS = 3;
+const AO_RESOLUTION = 0.5;
 export function createPostprocessing({ renderer, scene, camera }) {
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
   // Stencil: the tiles' ground marks where it is drawn, so the coarse base ground skips it.
@@ -32,8 +37,21 @@ export function createPostprocessing({ renderer, scene, camera }) {
     aoCamera.updateMatrixWorld();
   };
   syncAoCamera();
-  const aoPass = new GTAOPass(scene, aoCamera, size.x, size.y);
-  aoPass.output = GTAOPass.OUTPUT.Default;
+  const aoSize = (value) => Math.max(1, Math.round(value * AO_RESOLUTION));
+  const aoPass = new GTAOPass(scene, aoCamera, aoSize(size.x), aoSize(size.y));
+  const setAoPassSize = aoPass.setSize.bind(aoPass);
+  aoPass.setSize = (width, height) => setAoPassSize(aoSize(width), aoSize(height));
+  // AO is multiplied onto the image in place. GTAO's default output first copies the whole
+  // image into the other buffer and blends there: one full-screen pass more for nothing.
+  aoPass.output = GTAOPass.OUTPUT.Off;
+  aoPass.needsSwap = false;
+  const renderAoPass = aoPass.render.bind(aoPass);
+  aoPass.render = (renderer, writeBuffer, readBuffer, ...rest) => {
+    renderAoPass(renderer, writeBuffer, readBuffer, ...rest);
+    aoPass.blendMaterial.uniforms.intensity.value = aoPass.blendIntensity;
+    aoPass.blendMaterial.uniforms.tDiffuse.value = aoPass.pdRenderTarget.texture;
+    aoPass._renderPass(renderer, aoPass.blendMaterial, readBuffer);
+  };
   // GTAO renders depth/normals with one opaque override material, so transparent and
   // alpha-tested meshes (car contact shadow, lamp light pools, tree impostor cards, fence
   // mesh) would turn into solid rectangles and leave square AO halos. Hide them for that

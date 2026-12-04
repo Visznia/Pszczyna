@@ -61,7 +61,10 @@ async function build({ id, x, z, file }) {
     },
   };
   world.treeBatches = null;
+  world.tilePlotZones = null;
   await world.buildTile(tile, x, z);
+  // Garden zones (lawn, paving, aprons) for the grass on the main thread.
+  const plots = world.tilePlotZones ?? [];
 
   const { payload, transfer } = serializeScene(world.scene);
   for (const collider of colliders) {
@@ -78,7 +81,7 @@ async function build({ id, x, z, file }) {
     .map((building) => world.localFeature(building).points.map((point) => [point.x, point.z]));
   world.scene = null;
   self.postMessage(
-    { type: "tile", id, x, z, payload, colliders, footprints, buildMs: performance.now() - started },
+    { type: "tile", id, x, z, payload, colliders, footprints, plots, buildMs: performance.now() - started },
     transfer
   );
 }
