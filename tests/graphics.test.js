@@ -23,7 +23,11 @@ test("facade walls face outwards, carry facade attributes and the door wall flag
   const world = new GameWorld(null, null, {});
   world.origin = { lon: 0, lat: 0 };
   const footprint = [{ x: 0, z: 0 }, { x: 0, z: 10 }, { x: 20, z: 10 }, { x: 20, z: 0 }];
-  const geometry = world.buildWallGeometry(footprint, { id: 7, height: 9 }, 0xd9cfb8, "house");
+  const style = {
+    archetype: "house", material: 0, wall: 0xd9cfb8, accent: 0xeeeeee, trim: 0, ornament: 0, window: 0,
+    spacing: 4, windowWidth: 1.1, windowHeight: 1.3, storey: 3, windows: true,
+  };
+  const geometry = world.buildWallGeometry(footprint, { id: 7, height: 9 }, style, "house");
   const position = geometry.attributes.position;
   const normal = geometry.attributes.normal;
   assert.equal(position.count, 4 * 6);
@@ -32,18 +36,83 @@ test("facade walls face outwards, carry facade attributes and the door wall flag
     assert.ok(outward > 0, `wall vertex ${index} faces inwards`);
   }
   // Triangle winding agrees with the normal (front faces are the outside).
-  const a = new THREE.Vector3().fromBufferAttribute(position, 0);
-  const b = new THREE.Vector3().fromBufferAttribute(position, 1);
-  const c = new THREE.Vector3().fromBufferAttribute(position, 2);
-  const face = b.sub(a).cross(c.sub(a)).normalize();
-  assert.ok(face.dot(new THREE.Vector3().fromBufferAttribute(normal, 0)) > 0.99);
-
+  for (let index = 0; index < position.count; index += 3) {
+    const a = new THREE.Vector3().fromBufferAttribute(position, index);
+    const b = new THREE.Vector3().fromBufferAttribute(position, index + 1);
+    const c = new THREE.Vector3().fromBufferAttribute(position, index + 2);
+    const face = b.sub(a).cross(c.sub(a)).normalize();
+    assert.ok(face.dot(new THREE.Vector3().fromBufferAttribute(normal, index)) > 0.99);
+  }
+  // Flipped-tangent flag: the direction of increasing t is (-n.z, n.x) unless flag 32 is set.
   const facade = geometry.attributes.facade;
-  const flags = new Set();
-  for (let index = 0; index < facade.count; index++) flags.add(facade.getW(index));
-  // Plaster (0) + windows (4), one of the walls also has the door (8).
-  assert.deepEqual([...flags].sort((x, y) => x - y), [4, 12]);
+  const uv = geometry.attributes.uv;
+  for (let index = 0; index < position.count; index += 6) {
+    const flags = facade.getW(index);
+    const sign = flags & 32 ? -1 : 1;
+    const tx = -normal.getZ(index) * sign;
+    const tz = normal.getX(index) * sign;
+    // Along the wall: positions move the way t grows.
+    for (let k = 1; k < 6; k++) {
+      const dt = uv.getX(index + k) - uv.getX(index);
+      const along = (position.getX(index + k) - position.getX(index)) * tx + (position.getZ(index + k) - position.getZ(index)) * tz;
+      assert.ok(Math.abs(dt - along) < 1e-4, "t follows the wall tangent");
+    }
+  }
+  // Plaster (0) with windows (8) everywhere; exactly one wall carries the door (16).
+  const walls = new Map();
+  for (let index = 0; index < facade.count; index += 6) walls.set(index, facade.getW(index));
+  assert.ok([...walls.values()].every((flags) => (flags & 7) === 0 && flags & 8));
+  assert.equal([...walls.values()].filter((flags) => flags & 16).length, 1);
   assert.equal(geometry.attributes.windowParams.getW(0), 9);
+  assert.equal(geometry.attributes.surface.getX(0), 0);
+});
+
+test("building styles vary between buildings of one kind and keep tagged materials", async () => {
+  const { buildingStyle, WALL } = await import("../client/buildingStyle.js");
+  const context = { house: true, shed: false, area: 120, dense: 0 };
+  const walls = new Set();
+  const roofs = new Set();
+  for (let id = 1; id <= 60; id++) {
+    const style = buildingStyle({ id, height: 6.5 }, "house", context);
+    walls.add(style.wall);
+    roofs.add(style.roof);
+    assert.equal(style.archetype, "house");
+  }
+  assert.ok(walls.size > 25 && roofs.size > 20, `only ${walls.size} wall and ${roofs.size} roof colours`);
+  const brick = buildingStyle({ id: 3, height: 6.5, buildingMaterial: "brick" }, "house", context);
+  assert.equal(brick.material, WALL.brick);
+  const tagged = buildingStyle({ id: 3, height: 6.5, color: 0x123456, colorTagged: true }, "house", context);
+  assert.equal(tagged.wall, 0x123456);
+  // A compact block of tall buildings is an old town; a lone one is not.
+  assert.equal(buildingStyle({ id: 9, height: 12 }, "yes", { area: 300, dense: 12 }).archetype, "tenement");
+  assert.notEqual(buildingStyle({ id: 9, height: 12 }, "yes", { area: 300, dense: 1 }).archetype, "tenement");
+});
+
+test("a tile's buildings merge into one mesh plus one near-detail mesh with one material", () => {
+  const world = new GameWorld(new THREE.Scene(), null, {});
+  world.geoToLocal = (lon, lat) => ({ x: lon, z: lat });
+  const ring = (x, z, w, d) => [
+    { lon: x, lat: z }, { lon: x + w, lat: z }, { lon: x + w, lat: z + d }, { lon: x, lat: z + d }, { lon: x, lat: z },
+  ];
+  world.mapBuildings = [];
+  world.addBuildings([
+    { id: 1, kind: "house", height: 6, points: ring(0, 0, 10, 8) },
+    { id: 2, kind: "apartments", height: 15, roofShape: "flat", points: ring(30, 0, 40, 12) },
+    { id: 3, kind: "retail", height: 4, shop: "bakery", points: ring(0, 30, 12, 9) },
+  ]);
+  const meshes = world.scene.children.filter((child) => child.isMesh);
+  const buildings = meshes.filter((mesh) => mesh.name === "buildings");
+  const details = meshes.filter((mesh) => mesh.name === "buildingDetails");
+  assert.equal(buildings.length, 1);
+  assert.equal(details.length, 1);
+  assert.equal(buildings[0].material, details[0].material);
+  assert.equal(buildings[0].material.userData.shader, "building");
+  assert.equal(buildings[0].material.side, THREE.FrontSide);
+  // Every roof triangle that is not an underside faces up; walls, roofs and plinths all there.
+  const kinds = new Set(Array.from(buildings[0].geometry.attributes.surface.array.filter((_, index) => index % 4 === 0)));
+  assert.ok(kinds.has(0) && kinds.has(1), "walls and roofs are in the merged mesh");
+  const detailKinds = new Set(Array.from(details[0].geometry.attributes.surface.array.filter((_, index) => index % 4 === 0)));
+  assert.ok(detailKinds.has(5) && detailKinds.has(6), "a door and the bakery's awning are details");
 });
 
 test("impostor cards cover the model from every angle", () => {

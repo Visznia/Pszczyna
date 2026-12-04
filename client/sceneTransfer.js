@@ -14,7 +14,7 @@ import { applyMaterialShader } from "./materialShaders.js";
 
 const MATERIAL_KEYS = [
   "color", "emissive", "emissiveIntensity", "roughness", "metalness", "opacity", "transparent",
-  "side", "vertexColors", "flatShading", "polygonOffset", "polygonOffsetFactor", "polygonOffsetUnits",
+  "side", "shadowSide", "vertexColors", "flatShading", "polygonOffset", "polygonOffsetFactor", "polygonOffsetUnits",
   "depthWrite", "depthTest", "colorWrite", "alphaTest", "linewidth", "fog", "toneMapped", "wireframe", "blending",
   "envMapIntensity", "shininess", "specular",
   "clearcoat", "clearcoatRoughness", "ior", "reflectivity", "sheen", "transmission", "thickness",
@@ -164,6 +164,13 @@ export function createSceneDeserializer({ textures, resolveShared }) {
     if (descriptor.shader) {
       created.userData.shader = descriptor.shader;
       created.userData.shaderParams = descriptor.shaderParams;
+      // Extra samplers of a shader patch, named like the material's own texture slots.
+      const shaderTextures = descriptor.shaderParams?.textures;
+      if (shaderTextures) {
+        created.userData.shaderTextures = Object.fromEntries(
+          Object.entries(shaderTextures).map(([uniform, name]) => [uniform, textures[name] ?? null])
+        );
+      }
       applyMaterialShader(created);
     }
     return created;

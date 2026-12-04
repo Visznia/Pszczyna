@@ -346,9 +346,19 @@ kępki trawy.
   chropowatości — trawnik (źdźbła, koniczyna, suche źdźbła; powtarzalność rozbija shader
   drugą, obróconą próbką i dużymi plamami suchej i soczystej trawy), asfalt z pęknięciami, kostka brukowa, tynk, dachówka, siatka ogrodzeniowa;
   UV w metrach, kolory z tagów OSM barwią tekstury.
-- **Fasady w shaderze** (`client/materialShaders.js`): okna, ramy, parapety, cokół i drzwi
-  wynikają z wysokości i rodzaju budynku (cegła, drewno, wielka płyta, tynk); szyby odbijają
-  niebo, nocą część okien się świeci. Dachy: dachówka, blacha lub płaski.
+- **Budynki** (`client/buildingStyle.js`, shader `building` w `client/materialShaders.js`):
+  każdy budynek dostaje archetyp (dom, kamienica, blok, pawilon handlowy, hala, budynek
+  publiczny, garaż/szopa) i deterministyczny styl z ziarna swojego id: materiał elewacji
+  (tynk, cegła, drewno, wielka płyta, blacha), kolor ścian i akcentów, kolor stolarki,
+  ornament (gzymsy i boniowanie, pasy klatek schodowych, pasy podokienne, narożniki), typ i
+  rozstaw okien, wysokość kondygnacji, pokrycie dachu (dachówka, blacha, papa, żwir), drzwi,
+  kominy, panele słoneczne, balkony, witryny i bramy przejazdowe. Kamienice w zwartej
+  zabudowie starego miasta rozpoznajemy po liczbie wysokich sąsiadów. Kolory i materiały z
+  tagów OSM (`building:colour`, `roof:colour`, `*:material`) mają pierwszeństwo.
+  Okna, ramy, szprosy, parapety, wzory cegły i desek rysuje shader, z pokojami za szybą
+  (interior mapping: ściany, podłoga, meble, zasłony i rolety), które nocą się świecą;
+  drobne wzory z odległością przechodzą w średni kolor zamiast migotać. Geometria dokłada
+  kalenice, czapy kominów, daszki nad drzwiami, markizy w paski i balkony zgodne z siatką okien.
 - **Roślinność** (`client/foliage.js`, `client/grassField.js`): kafelki przysyłają tylko dane
   drzew (położenie, skala, obrót, odcień), a system drzew rysuje je w kilku wywołaniach:
   bliskie drzewa (do ok. 190 m) jako kołyszące się modele GLB, odrzucane poza kadrem co
@@ -385,6 +395,13 @@ GTAO rysuje własny przebieg normalnych i głębi kamerą o bliskiej płaszczyź
 pikseli oraz kępki trawy. Zgrubny teren całej mapy rysuje się tylko tam, gdzie nie ma terenu
 wczytanego kafelka (bufor szablonu), zamiast leżeć pod nim jako niewidoczna warstwa.
 
+Wszystkie budynki kafelka (ściany, dachy, cokoły, kominy, wieże) mają jeden wspólny materiał
+i łączą się w jedną siatkę na fragment kafelka, a drobne detale (drzwi, balkony, markizy) w
+drugą, ukrywaną w dalszych kafelkach — o ok. 150 wywołań rysowania mniej w centrum miasta.
+Rodzaj powierzchni i parametry fasady jadą w atrybutach wierzchołków, a do shadera
+fragmentów trafiają spakowane w trzy wektory (interpolacja varyingów to na zintegrowanych GPU
+główny koszt). Złączona geometria jest indeksowana (wspólne narożniki są spawane), a panele
+balustrad i płyty balkonów nie mają niewidocznych ścian.
 Kolizje budynków są łączone w jedną siatkę na kafelek. Presety ograniczają rozdzielczość
 renderowania i koszt cieni; mapa cieni odświeża się co kilka klatek, a drzewa nie rzucają
 osobnych cieni.

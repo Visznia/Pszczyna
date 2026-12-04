@@ -119,13 +119,23 @@ test("a building on a slope stands level on its highest corner, with a plinth be
     id: 7, kind: "house", height: 6, roofShape: "flat",
     points: [{ lon: 2, lat: -4 }, { lon: 14, lat: -4 }, { lon: 14, lat: 4 }, { lon: 2, lat: 4 }, { lon: 2, lat: -4 }],
   }]);
-  const walls = world.scene.children.find((child) => child.material?.userData?.shader === "facade");
-  const [low, high] = yRange(walls.geometry);
-  assert.ok(low >= 1.4 - 1e-6 && low < 1.45, `floor at the highest ground (${low})`);
-  assert.ok(high >= 1.4 + 6 - 1e-6);
-  const plinth = world.scene.getObjectByName("plinths");
-  assert.ok(plinth, "the lower side gets a plinth");
-  assert.ok(yRange(plinth.geometry)[0] < 0.2 - 0.1);
+  const buildings = world.scene.getObjectByName("buildings");
+  const position = buildings.geometry.attributes.position;
+  const surface = buildings.geometry.attributes.surface;
+  let wallLow = Infinity;
+  let wallHigh = -Infinity;
+  let plinthLow = Infinity;
+  for (let index = 0; index < position.count; index++) {
+    if (surface.getX(index) === 0) {
+      wallLow = Math.min(wallLow, position.getY(index));
+      wallHigh = Math.max(wallHigh, position.getY(index));
+    } else if (surface.getX(index) === 2) {
+      plinthLow = Math.min(plinthLow, position.getY(index));
+    }
+  }
+  assert.ok(wallLow >= 1.4 - 1e-6 && wallLow < 1.45, `floor at the highest ground (${wallLow})`);
+  assert.ok(wallHigh >= 1.4 + 6 - 1e-6);
+  assert.ok(plinthLow < 0.2 - 0.1, "the lower side gets a plinth down into the ground");
   // Walls and plinth collide at their own heights (the tile worker no longer lifts them).
   assert.ok(colliders.length >= 2);
   assert.ok(Math.min(...colliders[0].filter((_, index) => index % 3 === 1)) < 0.2);

@@ -234,11 +234,13 @@ test("each house gets exactly one front door", () => {
     ],
   }]);
 
-  const doors = world.scene.children.filter(
-    (child) => child.isInstancedMesh && child.geometry.parameters?.height === 2.1
-  );
-  assert.equal(doors.length, 1);
-  assert.equal(doors[0].count, 1);
+  const details = world.scene.getObjectByName("buildingDetails");
+  const surface = details.geometry.attributes.surface;
+  const index = details.geometry.index;
+  let doorCorners = 0;
+  for (let i = 0; i < index.count; i++) if (surface.getX(index.getX(i)) === 5) doorCorners++;
+  // One box door: 6 faces of 2 triangles.
+  assert.equal(doorCorners, 36);
 });
 
 test("building footprints keep multipolygon courtyards as holes", () => {

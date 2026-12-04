@@ -505,6 +505,9 @@ export function buildWorldData(merged, { generatedAt = new Date().toISOString() 
       points: pointsForRefs(refs),
     };
     if (roofHeight !== null) building.roofHeight = Math.min(roofHeight, 20);
+    // Untagged colours are only defaults; the client picks its own palette for those.
+    if (taggedColor(tags["building:colour"] ?? tags["building:color"] ?? tags.colour) !== null) building.colorTagged = true;
+    if (taggedColor(tags["roof:colour"] ?? tags["roof:color"]) !== null) building.roofColorTagged = true;
     if (tags.amenity) building.amenity = tags.amenity;
     if (holes.length) building.holes = holes.map(pointsForRefs).filter((hole) => hole.length >= 4);
     buildings.push(building);

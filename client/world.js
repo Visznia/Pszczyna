@@ -4,6 +4,9 @@ import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { TEXTURE_NAMES } from "./textures.js";
 import { buildRoadNetwork, simplifyPolyline } from "./roadNetwork.js";
 import { applyMaterialShader } from "./materialShaders.js";
+import {
+  ROOF, SURFACE, asBuildingPart, buildingStyle, indexBuildingGeometry, roofColorFor, shadeColor, trimBuildingPart,
+} from "./buildingStyle.js";
 import { FLAT_TERRAIN, deckProfile, loadTerrain } from "./terrain.js";
 import { buildPlots, findMedianRails, gateInterval, isDualCarriagewayCandidate } from "./roadsideDetails.js";
 
@@ -946,11 +949,46 @@ export function loadModelParts(url) {
   return modelPartsCache.get(url);
 }
 
-/** Per-vertex roof style for the roof shader: 0 tiles, 1 sheet metal, 2 flat. */
-function setRoofStyle(geometry, style) {
-  const count = geometry.attributes.position.count;
-  geometry.setAttribute("roofStyle", new THREE.Float32BufferAttribute(new Float32Array(count).fill(style), 1));
-  return geometry;
+/**
+ * Reverses the winding of the triangles of a geometry (all of them, or those `which` picks
+ * from their face normal) and recomputes the normals. Returns the non-indexed geometry.
+ */
+function reverseTriangles(geometry, which = () => true) {
+  const part = geometry.index ? geometry.toNonIndexed() : geometry;
+  if (part !== geometry) geometry.dispose();
+  const position = part.attributes.position;
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  for (let index = 0; index + 2 < position.count; index += 3) {
+    a.fromBufferAttribute(position, index);
+    b.fromBufferAttribute(position, index + 1);
+    c.fromBufferAttribute(position, index + 2);
+    const normal = b.sub(a).cross(c.sub(a));
+    if (!which(normal)) continue;
+    for (const attribute of Object.values(part.attributes)) {
+      const size = attribute.itemSize;
+      const array = attribute.array;
+      for (let k = 0; k < size; k++) {
+        const first = array[(index + 1) * size + k];
+        array[(index + 1) * size + k] = array[(index + 2) * size + k];
+        array[(index + 2) * size + k] = first;
+      }
+    }
+  }
+  part.deleteAttribute("normal");
+  part.computeVertexNormals();
+  return part;
+}
+
+/** Underside of a roof: the same triangles facing the other way. */
+function flipBuildingTriangles(geometry) {
+  return reverseTriangles(geometry);
+}
+
+/** Turns every triangle of a horizontal surface to face up (front faces only are drawn). */
+function orientBuildingTrianglesUp(geometry) {
+  return reverseTriangles(geometry, (normal) => normal.y < 0);
 }
 
 /**
@@ -2102,8 +2140,6 @@ export class GameWorld {
       // Buildings are built at their own (levelled) height.
       this.withDrape("none", () => this.addBuildings(tile.buildings ?? []));
       this.asDetail(() => this.withDrape("none", () => this.addShopSigns(this.pendingShopSigns)));
-      this.withDrape("none", () => this.addChurchTowers(tile.buildings ?? []));
-      this.withDrape("none", () => this.addCastleTowers(tile.buildings ?? []));
       this.asDetail(() => this.withDrape("terrain", () => this.addGrass(this.mapAreas)));
       await this.withDrape("terrain", () => this.addTrees(tile.trees ?? [], this.mapAreas));
       await this.asDetail(() => this.addPointsOfInterest(pois));
@@ -3376,9 +3412,13 @@ export class GameWorld {
     return Number.isFinite(high) ? high : 0;
   }
 
-  /** Plinth (cokół) quads under the walls of a levelled building, down into the ground. */
-  pushPlinth(target, footprint, base) {
-    if (this.terrain.flat) return;
+  /**
+   * Plinth (cokół) quads under the walls of a levelled building, down into the ground, wound
+   * to face outwards. Returns the triangle positions (also used as the plinth collider).
+   */
+  plinthPositions(footprint, base) {
+    if (this.terrain.flat) return [];
+    const positions = [];
     for (let index = 0; index < footprint.length; index++) {
       const a = footprint[index];
       const b = footprint[(index + 1) % footprint.length];
@@ -3386,53 +3426,142 @@ export class GameWorld {
       const groundB = this.heightAt(b.x, b.z);
       if (base - Math.min(groundA, groundB) < 0.04) continue;
       const top = base + 0.06;
-      target.push(
-        a.x, top, a.z, b.x, top, b.z, b.x, groundB - 0.2, b.z,
-        a.x, top, a.z, b.x, groundB - 0.2, b.z, a.x, groundA - 0.2, a.z
-      );
+      const length = Math.hypot(b.x - a.x, b.z - a.z);
+      if (length < 0.05) continue;
+      // Triangles (a, b, b-low) face (dz, -dx); flip them when that is the inside.
+      const probeX = (a.x + b.x) / 2 + ((b.z - a.z) / length) * 0.05;
+      const probeZ = (a.z + b.z) / 2 - ((b.x - a.x) / length) * 0.05;
+      const quad = [
+        [a.x, top, a.z], [b.x, top, b.z], [b.x, groundB - 0.2, b.z],
+        [a.x, top, a.z], [b.x, groundB - 0.2, b.z], [a.x, groundA - 0.2, a.z],
+      ];
+      if (pointInPolygon(probeX, probeZ, footprint)) {
+        [quad[1], quad[2]] = [quad[2], quad[1]];
+        [quad[4], quad[5]] = [quad[5], quad[4]];
+      }
+      for (const vertex of quad) positions.push(...vertex);
     }
+    return positions;
   }
 
-  addPlinths(positions) {
-    if (!positions.length) return;
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-    geometry.computeVertexNormals();
-    const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-      color: 0x8d8a83,
-      roughness: 1,
-      side: THREE.DoubleSide,
-    }));
+  /** The one material every building part shares (see the `building` shader patch). */
+  buildingMaterial() {
+    if (!this.sharedBuildingMaterial) {
+      const material = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        ...this.textureSet("facade"),
+        vertexColors: true,
+        roughness: 1,
+      });
+      // Walls are closed and roofs get an underside, so only front faces are drawn; shadows
+      // keep both sides as before (thin parts like parapets must still cast).
+      material.shadowSide = THREE.DoubleSide;
+      material.userData.shader = "building";
+      material.userData.shaderParams = { textures: { uRoofMap: "roof", uRoofNormal: "roofNormal", uRoofRough: "roofRough" } };
+      this.sharedBuildingMaterial = material;
+    }
+    return this.sharedBuildingMaterial;
+  }
+
+  /** Box-shaped part (door, chimney, balcony slab, awning…) as a building part. */
+  buildingBox({ size, position, angle = 0, color, kind = SURFACE.plain, sub = 0, faces = null }) {
+    const geometry = new THREE.BoxGeometry(size[0], size[1], size[2]);
+    // `faces`: only these sides (+x, -x, +y, -y, +z, -z = 0–5), for panels and parts against a wall.
+    if (faces) {
+      const index = geometry.index.array;
+      const kept = [];
+      for (const face of faces) for (let i = face * 6; i < face * 6 + 6; i++) kept.push(index[i]);
+      geometry.setIndex(kept);
+      geometry.clearGroups();
+    }
+    geometry.applyMatrix4(new THREE.Matrix4().compose(
+      new THREE.Vector3(...position),
+      new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), angle),
+      new THREE.Vector3(1, 1, 1)
+    ));
+    return asBuildingPart(geometry, { kind, color, sub });
+  }
+
+  /** Merges building parts into one mesh with the shared building material. */
+  addBuildingMesh(parts, name) {
+    if (!parts.length) return null;
+    const merged = mergeGeometries(parts.map(trimBuildingPart), false);
+    for (const part of parts) part.dispose();
+    if (!merged) return null;
+    // Parts are non-indexed so they merge; shared corners are welded back (about a third fewer vertices).
+    const geometry = indexBuildingGeometry(merged);
+    const mesh = new THREE.Mesh(geometry, this.buildingMaterial());
+    mesh.name = name;
+    mesh.castShadow = true;
     mesh.receiveShadow = true;
-    mesh.name = "plinths";
     this.scene.add(mesh);
-    this.physics?.addTrimesh?.(
-      new Float32Array(positions),
-      Uint32Array.from({ length: positions.length / 3 }, (_, index) => index),
-      { friction: 0.1, restitution: 0 }
-    );
+    return mesh;
+  }
+
+  /**
+   * Counts buildings of at least 7 m within 60 m of a point (among the tile's and its
+   * neighbours' buildings): tells a compact old town from a lone tall building.
+   */
+  denseBuildingCounter() {
+    const cell = 60;
+    const grid = new Map();
+    for (const building of this.mapBuildings ?? []) {
+      if ((building.height ?? 0) < 7 || !building.points?.length) continue;
+      let x = 0;
+      let z = 0;
+      for (const point of building.points) {
+        const local = this.geoToLocal(point.lon, point.lat);
+        x += local.x / building.points.length;
+        z += local.z / building.points.length;
+      }
+      const key = `${Math.floor(x / cell)}:${Math.floor(z / cell)}`;
+      if (!grid.has(key)) grid.set(key, []);
+      grid.get(key).push(x, z);
+    }
+    return (center) => {
+      let count = 0;
+      const cx = Math.floor(center.x / cell);
+      const cz = Math.floor(center.z / cell);
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const list = grid.get(`${cx + dx}:${cz + dz}`);
+          if (!list) continue;
+          for (let index = 0; index < list.length; index += 2) {
+            if (Math.hypot(list[index] - center.x, list[index + 1] - center.z) < 60) count++;
+          }
+        }
+      }
+      return count;
+    };
   }
 
   addBuildings(buildings) {
     const chunks = new Map();
+    const chunkAt = (x, z) => {
+      const key = chunkKeyFor(x, z);
+      if (!chunks.has(key)) chunks.set(key, { walls: [], parts: [], boxes: [], detailBoxes: [], fixed: [] });
+      return chunks.get(key);
+    };
     // A building stands level: everything made for it is raised to its floor (buildingBase),
-    // and a plinth fills the gap to lower ground along its walls.
-    const plinths = [];
+    // and a plinth fills the gap to lower ground along its walls (already at ground height).
+    const plinthColliders = [];
     let levelling = null;
     const flushLevel = () => {
       if (levelling?.base) {
         const { chunk, base, counts, signs } = levelling;
         for (const [key, list] of Object.entries(chunk)) {
+          if (key === "fixed") continue;
           for (const item of list.slice(counts[key])) {
             if (item.isBufferGeometry) item.translate(0, base, 0);
-            else if (item.position) item.position[1] += base;
-            else item.y += base;
+            else item.position[1] += base;
           }
         }
         for (const sign of this.pendingShopSigns?.slice(signs) ?? []) sign.y += base;
       }
       levelling = null;
     };
+    const denseAround = this.denseBuildingCounter();
+    this.buildingStyles = new Map();
     for (const building of buildings) {
       flushLevel();
       if (building.points.length < 4) continue;
@@ -3445,13 +3574,7 @@ export class GameWorld {
       }
       if (footprint.length < 3) continue;
       const center = pointsCenter(footprint);
-      const chunkKey = chunkKeyFor(center.x, center.z);
-      if (!chunks.has(chunkKey)) {
-        chunks.set(chunkKey, {
-          buildings: [], roofs: [], gables: [], doors: [], chimneys: [], details: [], rooftop: [],
-        });
-      }
-      const chunk = chunks.get(chunkKey);
+      const chunk = chunkAt(center.x, center.z);
       const base = this.buildingBase(footprint);
       levelling = {
         chunk,
@@ -3460,15 +3583,23 @@ export class GameWorld {
         signs: this.pendingShopSigns?.length ?? 0,
       };
       const kind = building.kind ?? "yes";
-      const color = this.buildingColorVariant(building.color ?? 0xc0a68d, building.id ?? 1);
       const id = building.id ?? 1;
       const massing = this.buildingMassing(building, kind, footprint);
-      const geometry = this.buildWallGeometry(footprint, { ...building, parapet: massing.parapet }, color, kind);
-      if (!geometry) continue;
-      chunk.buildings.push(geometry);
-      this.pushPlinth(plinths, footprint, base);
+      const area = Math.abs(signedFootprintArea(footprint));
+      const style = buildingStyle(building, kind, { house: massing.house, shed: massing.shed, area, dense: denseAround(center) });
+      this.buildingStyles.set(id, style);
+      const walls = this.buildWallGeometry(footprint, { ...building, parapet: massing.parapet }, style, kind);
+      if (!walls) continue;
+      chunk.walls.push(walls);
+      const plinth = this.plinthPositions(footprint, base);
+      if (plinth.length) {
+        plinthColliders.push(...plinth);
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute("position", new THREE.Float32BufferAttribute(plinth, 3));
+        geometry.computeVertexNormals();
+        chunk.fixed.push(asBuildingPart(geometry, { kind: SURFACE.plinth, color: shadeColor(style.wall, 0.55, 0x777777, 0.35) }));
+      }
 
-      let doorEdgeIndex = -1;
       if (building.shop) {
         let longestEdge = null;
         for (let edge = 0; edge < footprint.length; edge++) {
@@ -3481,23 +3612,27 @@ export class GameWorld {
           const dx = longestEdge.b.x - longestEdge.a.x;
           const dz = longestEdge.b.z - longestEdge.a.z;
           const length = longestEdge.length;
-          const outwardX = dz / length;
-          const outwardZ = -dx / length;
+          const winding = Math.sign(signedFootprintArea(footprint)) || 1;
+          const outwardX = winding * dz / length;
+          const outwardZ = winding * -dx / length;
           const awningColor = {
             supermarket: 0x668a5a,
             bakery: 0xb98b55,
             clothes: 0x7f698d,
             convenience: 0x8d7a58,
             pharmacy: 0x6e9c76,
-          }[building.shop] ?? 0x8a8a78;
+            butcher: 0x9a4a42,
+            hairdresser: 0x4e6e8e,
+          }[building.shop] ?? [0x8a8a78, 0x7a4a42, 0x3f5f78, 0x5f7a4a][Math.floor(deterministicUnit(id + 61) * 4)];
           const angle = -Math.atan2(dz, dx);
           const midX = (longestEdge.a.x + longestEdge.b.x) / 2;
           const midZ = (longestEdge.a.z + longestEdge.b.z) / 2;
           const frontWidth = Math.min(length * 0.72, 5);
-          // Awning, storefront and (for bakeries) a sign — merged into one mesh per chunk.
-          chunk.details.push(
-            { size: [frontWidth, 0.08, 0.7], position: [midX + outwardX * 0.38, 2.55, midZ + outwardZ * 0.38], angle, color: awningColor },
-            { size: [frontWidth, 1.15, 0.09], position: [midX + outwardX * 0.09, 1.62, midZ + outwardZ * 0.09], angle, color: awningColor }
+          const awningY = Math.min(style.storey - 0.45, 3.1);
+          // A striped awning over the shop windows the facade shader draws.
+          chunk.detailBoxes.push(
+            { size: [frontWidth, 0.06, 1.1], position: [midX + outwardX * 0.58, awningY, midZ + outwardZ * 0.58], angle, color: awningColor, kind: SURFACE.awning },
+            { size: [frontWidth, 0.28, 0.04], position: [midX + outwardX * 1.12, awningY - 0.15, midZ + outwardZ * 1.12], angle, color: awningColor, kind: SURFACE.awning }
           );
           if (building.name) {
             const signWidth = Math.min(frontWidth, Math.max(1.6, building.name.length * 0.24 + 0.5));
@@ -3505,24 +3640,17 @@ export class GameWorld {
               text: building.name,
               width: signWidth,
               x: midX + outwardX * 0.2,
-              y: 3.12,
+              y: awningY + 0.55,
               z: midZ + outwardZ * 0.2,
               angle: angle + Math.PI,
-              seed: building.id ?? 1,
-            });
-          }
-          if (building.shop === "bakery" && !building.name) {
-            chunk.details.push({
-              size: [Math.min(length * 0.42, 3.2), 0.32, 0.12],
-              position: [midX + outwardX * 0.16, 3.15, midZ + outwardZ * 0.16],
-              angle,
-              color: 0x6f442f,
+              seed: id,
             });
           }
         }
       }
-      if (RESIDENTIAL_KINDS.has(kind) && building.height >= 4) {
-        // Exactly one front door, centred on the longest wall.
+      if (RESIDENTIAL_KINDS.has(kind) && building.height >= 4 && !style.shopfront) {
+        // Exactly one front door, centred on the longest wall, with a small canopy on houses.
+        let doorEdgeIndex = -1;
         let longestEdgeLength = 0;
         for (let edge = 0; edge < footprint.length; edge++) {
           const a = footprint[edge];
@@ -3540,45 +3668,78 @@ export class GameWorld {
           const dz = b.z - a.z;
           const outwardX = winding * dz / longestEdgeLength;
           const outwardZ = winding * -dx / longestEdgeLength;
-          chunk.doors.push({
-            x: (a.x + b.x) / 2 + outwardX * 0.07,
-            y: 1.08,
-            z: (a.z + b.z) / 2 + outwardZ * 0.07,
-            angle: Math.atan2(-dz, dx),
-            color: [0x49392e, 0x624633, 0x3e4543][Math.floor(deterministicUnit((building.id ?? 1) + 83) * 3)],
+          const [doorWidth, doorHeight] = style.archetype === "tenement" ? [1.3, 2.6]
+            : style.archetype === "block" ? [1.4, 2.3] : [1.0, 2.1];
+          const midX = (a.x + b.x) / 2;
+          const midZ = (a.z + b.z) / 2;
+          const angle = Math.atan2(-dz, dx);
+          chunk.detailBoxes.push({
+            size: [doorWidth, doorHeight, 0.14],
+            position: [midX + outwardX * 0.07, 0.03 + doorHeight / 2, midZ + outwardZ * 0.07],
+            angle,
+            color: style.door,
+            kind: SURFACE.door,
           });
+          if (style.archetype === "house" && deterministicUnit(id + 87) < 0.55 || style.archetype === "block") {
+            const depth = style.archetype === "block" ? 1.4 : 0.8;
+            chunk.detailBoxes.push({
+              size: [doorWidth + (style.archetype === "block" ? 1.6 : 0.6), 0.1, depth],
+              position: [midX + outwardX * depth / 2, doorHeight + 0.3, midZ + outwardZ * depth / 2],
+              angle,
+              color: style.archetype === "block" ? 0xb5b2aa : shadeColor(style.roof, 0.9),
+            });
+          }
         }
       }
-      const roofColor = this.buildingColorVariant(building.roofColor ?? 0x80695b, id + 37);
-      const roofMaterial = String(building.roofMaterial ?? "").toLowerCase();
-      const metalRoof = ["metal", "tin", "copper", "steel"].includes(roofMaterial);
-      const tiledRoof = ["roof_tiles", "tile", "tiles", "clay", "slate"].includes(roofMaterial);
+
       const pitchedRoof = massing.roofShape !== "flat" && !building.holes?.length
         ? this.createCompoundRoof(footprint, building.height + 0.065, building.roofHeight ?? null, massing.roofShape, {
             overhang: massing.overhang,
             pitch: massing.pitch,
           })
         : null;
+      const cover = pitchedRoof
+        ? (style.roofCover <= ROOF.metal ? style.roofCover : ROOF.metal)
+        : (style.roofCover >= ROOF.membrane ? style.roofCover : ROOF.membrane);
+      const roofColor = roofColorFor(style, cover, id);
       if (pitchedRoof) {
-        setRoofStyle(pitchedRoof.roof, metalRoof || (massing.shed && !tiledRoof) ? 1 : 0);
-        colorizeGeometry(pitchedRoof.roof, roofColor);
-        colorizeGeometry(pitchedRoof.gables, color);
-        chunk.roofs.push(pitchedRoof.roof);
-        chunk.gables.push(pitchedRoof.gables);
+        if (massing.overhang > 0) {
+          // Underside of the eaves (painted boards), seen from the street.
+          const soffit = flipBuildingTriangles(pitchedRoof.roof.clone()).translate(0, -0.04, 0);
+          chunk.parts.push(asBuildingPart(soffit, {
+            kind: SURFACE.plain,
+            color: deterministicUnit(id + 97) < 0.5 ? 0xe6e1d6 : 0x6b5442,
+          }));
+        }
+        chunk.parts.push(asBuildingPart(pitchedRoof.roof, { kind: SURFACE.roof, color: roofColor, sub: cover }));
+        chunk.parts.push(this.gableFacade(pitchedRoof.gables, footprint, style, building));
+        const ridge = pitchedRoof.ridge;
+        const ridgeLength = Math.hypot(ridge.b[0] - ridge.a[0], ridge.b[2] - ridge.a[2]);
+        if (ridgeLength > 0.6 && cover === ROOF.tiles) {
+          chunk.boxes.push({
+            size: [ridgeLength + 0.2, 0.13, 0.28],
+            position: [(ridge.a[0] + ridge.b[0]) / 2, pitchedRoof.ridgeY + 0.03, (ridge.a[2] + ridge.b[2]) / 2],
+            angle: -Math.atan2(ridge.b[2] - ridge.a[2], ridge.b[0] - ridge.a[0]),
+            color: shadeColor(roofColor, 0.78),
+          });
+        }
+        if (style.solar) {
+          const panels = this.solarPanels(pitchedRoof.planes ?? [], id);
+          if (panels) chunk.parts.push(panels);
+        }
       } else {
-        const roof = new THREE.ShapeGeometry(shape);
-        roof.rotateX(Math.PI / 2);
+        const roof = orientBuildingTrianglesUp(new THREE.ShapeGeometry(shape).rotateX(Math.PI / 2));
         roof.translate(0, building.height + 0.065, 0);
-        setRoofStyle(roof, metalRoof ? 1 : tiledRoof ? 0 : 2);
-        colorizeGeometry(roof, roofColor);
-        chunk.roofs.push(roof);
+        chunk.parts.push(asBuildingPart(roof, { kind: SURFACE.roof, color: roofColor, sub: cover }));
+        if (massing.parapet > 0) {
+          chunk.parts.push(this.parapetInside(footprint, building.height + 0.065, building.height + 0.03 + massing.parapet,
+            shadeColor(style.wall, 0.86)));
+        }
       }
 
-      if (!pitchedRoof && (roofMaterial === "tar_paper" || massing.parapet > 0)) {
+      if (!pitchedRoof && (String(building.roofMaterial ?? "").toLowerCase() === "tar_paper" || massing.parapet > 0)) {
         // Coping on top of the parapet / membrane seams along the edges.
-        const seamColor = massing.parapet > 0
-          ? this.buildingColorVariant(0xb9b5ab, id + 91)
-          : this.buildingColorVariant(building.roofColor ?? 0x756e64, id + 91);
+        const seamColor = massing.parapet > 0 ? shadeColor(style.accent ?? style.wall, 1.0, 0xb9b5ab, 0.6) : shadeColor(roofColor, 0.85);
         for (let edge = 0; edge < footprint.length; edge++) {
           const a = footprint[edge];
           const b = footprint[(edge + 1) % footprint.length];
@@ -3586,7 +3747,7 @@ export class GameWorld {
           const dz = b.z - a.z;
           const length = Math.hypot(dx, dz);
           if (length < 1.5) continue;
-          chunk.details.push({
+          chunk.detailBoxes.push({
             size: [length + 0.12, massing.parapet > 0 ? 0.07 : 0.018, massing.parapet > 0 ? 0.3 : 0.035],
             position: [(a.x + b.x) / 2, building.height + massing.parapet + 0.065, (a.z + b.z) / 2],
             angle: -Math.atan2(dz, dx),
@@ -3594,113 +3755,235 @@ export class GameWorld {
           });
         }
       }
-      if (!pitchedRoof) this.addRooftopStructures(chunk.rooftop, footprint, building, massing, color);
-      if (massing.balconies) this.addBalconies(chunk.details, footprint, building, kind, color);
+      if (!pitchedRoof) this.addRooftopStructures(chunk.boxes, footprint, building, massing, style.wall);
+      if (massing.balconies && style.balconies) this.addBalconies(chunk.detailBoxes, footprint, building, style);
 
-      if (RESIDENTIAL_KINDS.has(kind) && building.height >= 4.5 && deterministicUnit(id) > 0.5 &&
-        pitchedRoof?.shape !== "skillion") {
+      if ((RESIDENTIAL_KINDS.has(kind) || style.archetype === "tenement") && building.height >= 4.5 &&
+        deterministicUnit(id) > (style.archetype === "tenement" ? 0.2 : 0.5) && pitchedRoof?.shape !== "skillion") {
         const chimneyHeight = 0.55 + deterministicUnit(id + 41) * 0.55;
-        const color = [0x9a5545, 0x795b50, 0xa66c52][Math.floor(deterministicUnit(id + 53) * 3)];
+        let chimney = null;
         if (pitchedRoof) {
           // Through the roof next to the ridge, a quarter of the way along it.
           const t = deterministicUnit(id + 59) < 0.5 ? 0.28 : 0.72;
           const [ax, , az] = pitchedRoof.ridge.a;
           const [bx, , bz] = pitchedRoof.ridge.b;
           const total = chimneyHeight + 0.9;
-          chunk.chimneys.push({
-            x: ax + (bx - ax) * t,
-            y: pitchedRoof.ridgeY - 0.9 + total / 2,
-            z: az + (bz - az) * t,
-            height: total,
-            color,
-          });
+          chimney = { x: ax + (bx - ax) * t, y: pitchedRoof.ridgeY - 0.9 + total / 2, z: az + (bz - az) * t, height: total };
         } else if (pointInPolygon(center.x, center.z, footprint)) {
-          chunk.chimneys.push({
+          chimney = {
             x: center.x,
             y: building.height + massing.parapet + 0.065 + chimneyHeight / 2,
             z: center.z,
             height: chimneyHeight,
-            color,
-          });
+          };
+        }
+        if (chimney) {
+          chunk.boxes.push(
+            { size: [0.58, chimney.height, 0.58], position: [chimney.x, chimney.y, chimney.z], color: style.chimney },
+            { size: [0.72, 0.1, 0.72], position: [chimney.x, chimney.y + chimney.height / 2 + 0.05, chimney.z], color: shadeColor(style.chimney, 0.7) }
+          );
         }
       }
     }
-
     flushLevel();
-    this.addPlinths(plinths);
-    for (const chunk of chunks.values()) {
-      if (chunk.buildings.length) {
-        const geometry = mergeGeometries(chunk.buildings, false);
-        for (const part of chunk.buildings) part.dispose();
-        if (geometry) {
-          const positions = geometry.attributes.position.array;
-          const index = geometry.index;
-          const indices = index
-            ? Uint32Array.from(index.array)
-            : Uint32Array.from({ length: geometry.attributes.position.count }, (_, i) => i);
-          // The physics sink is RAPIER on the main thread and a recorder inside the tile worker.
-          this.physics?.addTrimesh?.(new Float32Array(positions), indices, { friction: 0.1, restitution: 0 });
 
-          const material = new THREE.MeshStandardMaterial({
-            color: 0xffffff,
-            ...this.textureSet("facade"),
-            vertexColors: true,
-            roughness: 1,
-            side: THREE.DoubleSide,
-          });
-          material.userData.shader = "facade";
-          const mesh = new THREE.Mesh(geometry, material);
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
-          this.scene.add(mesh);
-        }
-      }
+    // Church and castle towers join the building mesh of the chunk they stand in.
+    const towers = [];
+    this.addChurchTowers(buildings, towers);
+    this.addCastleTowers(buildings, towers);
+    for (const { part, x, z } of towers) chunkAt(x, z).fixed.push(part);
 
-      if (chunk.roofs.length) {
-        const geometry = mergeGeometries(chunk.roofs, false);
-        for (const part of chunk.roofs) part.dispose();
-        if (geometry) {
-          const material = new THREE.MeshStandardMaterial({
-            color: 0xffffff,
-            ...this.textureSet("roof"),
-            vertexColors: true,
-            roughness: 1,
-            side: THREE.DoubleSide,
-          });
-          material.normalScale.set(1.2, 1.2);
-          material.userData.shader = "roof";
-          const mesh = new THREE.Mesh(geometry, material);
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
-          this.scene.add(mesh);
-        }
-      }
-
-      if (chunk.gables.length) {
-        const geometry = mergeGeometries(chunk.gables, false);
-        for (const part of chunk.gables) part.dispose();
-        if (geometry) {
-          const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-            color: 0xffffff,
-            ...this.textureSet("facade"),
-            vertexColors: true,
-            roughness: 1,
-            side: THREE.DoubleSide,
-          }));
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
-          this.scene.add(mesh);
-        }
-      }
-
-      // Roof housings are large enough to stay visible from afar (not a near-only detail).
-      if (chunk.rooftop.length) this.addBuildingDetails(chunk.rooftop);
-      this.asDetail(() => {
-        if (chunk.doors.length) this.addBuildingDoors(chunk.doors);
-        if (chunk.chimneys.length) this.addChimneys(chunk.chimneys);
-        if (chunk.details.length) this.addBuildingDetails(chunk.details);
-      });
+    if (plinthColliders.length) {
+      this.physics?.addTrimesh?.(
+        new Float32Array(plinthColliders),
+        Uint32Array.from({ length: plinthColliders.length / 3 }, (_, index) => index),
+        { friction: 0.1, restitution: 0 }
+      );
     }
+    for (const chunk of chunks.values()) {
+      if (chunk.walls.length) {
+        // The physics sink is RAPIER on the main thread and a recorder inside the tile worker.
+        let total = 0;
+        for (const wall of chunk.walls) total += wall.attributes.position.array.length;
+        const positions = new Float32Array(total);
+        let offset = 0;
+        for (const wall of chunk.walls) {
+          positions.set(wall.attributes.position.array, offset);
+          offset += wall.attributes.position.array.length;
+        }
+        this.physics?.addTrimesh?.(positions, Uint32Array.from({ length: total / 3 }, (_, index) => index), {
+          friction: 0.1,
+          restitution: 0,
+        });
+      }
+      // Everything seen from afar in one draw: walls, gables, roofs, plinths, chimneys, roof
+      // housings, ridges and solar panels. Doors, balconies, awnings and copings are near-only.
+      this.addBuildingMesh([
+        ...chunk.walls, ...chunk.parts, ...chunk.fixed, ...chunk.boxes.map((box) => this.buildingBox(box)),
+      ], "buildings");
+      this.asDetail(() => this.addBuildingMesh(chunk.detailBoxes.map((box) => this.buildingBox(box)), "buildingDetails"));
+    }
+  }
+
+  /**
+   * Gable (and skillion side) walls of a pitched roof with the wall attributes of the facade:
+   * metres along each wall plane, outward winding, and an attic window on tall gables.
+   */
+  gableFacade(gables, footprint, style, building) {
+    const source = gables.index ? gables.toNonIndexed() : gables;
+    const positions = Array.from(source.attributes.position.array);
+    if (source !== gables) source.dispose();
+    gables.dispose();
+    const center = pointsCenter(footprint);
+    const eave = building.height + 0.065;
+    const triangles = [];
+    const planes = new Map();
+    const a = new THREE.Vector3();
+    const b = new THREE.Vector3();
+    const c = new THREE.Vector3();
+    const normal = new THREE.Vector3();
+    for (let index = 0; index + 8 < positions.length; index += 9) {
+      a.fromArray(positions, index);
+      b.fromArray(positions, index + 3);
+      c.fromArray(positions, index + 6);
+      normal.subVectors(b, a).cross(new THREE.Vector3().subVectors(c, a));
+      normal.y = 0;
+      if (normal.lengthSq() < 1e-8) continue;
+      normal.normalize();
+      const middleX = (a.x + b.x + c.x) / 3 - center.x;
+      const middleZ = (a.z + b.z + c.z) / 3 - center.z;
+      let vertices = [a.toArray(), b.toArray(), c.toArray()];
+      if (normal.x * middleX + normal.z * middleZ < 0) {
+        normal.negate();
+        vertices = [vertices[0], vertices[2], vertices[1]];
+      }
+      const tx = -normal.z;
+      const tz = normal.x;
+      const key = `${Math.round(normal.x * 40)}:${Math.round(normal.z * 40)}:${Math.round((normal.x * a.x + normal.z * a.z) * 4)}`;
+      if (!planes.has(key)) planes.set(key, { min: Infinity, max: -Infinity, top: -Infinity });
+      const plane = planes.get(key);
+      for (const [x, y, z] of vertices) {
+        const t = x * tx + z * tz;
+        plane.min = Math.min(plane.min, t);
+        plane.max = Math.max(plane.max, t);
+        plane.top = Math.max(plane.top, y);
+      }
+      triangles.push({ vertices, normal: normal.clone(), plane });
+    }
+    const geometry = new THREE.BufferGeometry();
+    const out = { position: [], normal: [], uv: [], facade: [] };
+    const seed = Math.floor(deterministicUnit(building.id ?? 1) * 997);
+    const windows = style.windows && ["house", "tenement", "public", "block"].includes(style.archetype);
+    for (const { vertices, normal: n, plane } of triangles) {
+      const attic = windows && plane.top - eave >= 2.5 && plane.max - plane.min >= 3;
+      const flags = style.material + (attic ? 8 + 64 : 0);
+      for (const [x, y, z] of vertices) {
+        const t = x * -n.z + z * n.x - plane.min;
+        out.position.push(x, y, z);
+        out.normal.push(n.x, 0, n.z);
+        out.uv.push(t, y);
+        out.facade.push(t, plane.max - plane.min, seed, flags);
+      }
+    }
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(out.position, 3));
+    geometry.setAttribute("normal", new THREE.Float32BufferAttribute(out.normal, 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(out.uv, 2));
+    geometry.setAttribute("facade", new THREE.Float32BufferAttribute(out.facade, 4));
+    this.setFacadeConstants(geometry, style, building.height);
+    return geometry;
+  }
+
+  /** Per-building wall attributes that do not change along the wall. */
+  setFacadeConstants(geometry, style, height) {
+    const count = geometry.attributes.position.count;
+    const color = new THREE.Color(style.wall);
+    const accent = new THREE.Color(style.accent ?? style.wall);
+    const fill = (size, values) => {
+      const array = new Float32Array(count * size);
+      for (let index = 0; index < count; index++) array.set(values, index * size);
+      return new THREE.Float32BufferAttribute(array, size);
+    };
+    geometry.setAttribute("color", fill(3, [color.r, color.g, color.b]));
+    geometry.setAttribute("accent", fill(4, [accent.r, accent.g, accent.b, style.storey]));
+    geometry.setAttribute("surface", fill(4, [SURFACE.wall, style.trim, style.ornament, style.window]));
+    geometry.setAttribute("windowParams", fill(4, [style.spacing, style.windowWidth, style.windowHeight, height]));
+  }
+
+  /** Inner face of a parapet around a flat roof (seen from above), wound to face inwards. */
+  parapetInside(footprint, bottom, top, color) {
+    const positions = [];
+    for (let index = 0; index < footprint.length; index++) {
+      const a = footprint[index];
+      const b = footprint[(index + 1) % footprint.length];
+      const length = Math.hypot(b.x - a.x, b.z - a.z);
+      if (length < 0.05) continue;
+      // Triangle (a-low, b-low, b-high) faces (-dz, dx): keep it when that points inside.
+      const probeX = (a.x + b.x) / 2 - ((b.z - a.z) / length) * 0.05;
+      const probeZ = (a.z + b.z) / 2 + ((b.x - a.x) / length) * 0.05;
+      const quad = [[a.x, bottom, a.z], [b.x, bottom, b.z], [b.x, top, b.z], [a.x, bottom, a.z], [b.x, top, b.z], [a.x, top, a.z]];
+      if (!pointInPolygon(probeX, probeZ, footprint)) {
+        [quad[1], quad[2]] = [quad[2], quad[1]];
+        [quad[4], quad[5]] = [quad[5], quad[4]];
+      }
+      for (const vertex of quad) positions.push(...vertex);
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geometry.computeVertexNormals();
+    return asBuildingPart(geometry, { kind: SURFACE.plain, color });
+  }
+
+  /**
+   * A rack of solar modules on the roof plane facing most to the south (or east/west), kept
+   * clear of the eaves, ridge and hips. `planes` are [eave start, eave end, ridge end, ridge start].
+   */
+  solarPanels(planes, seed) {
+    let best = null;
+    for (const corners of planes) {
+      const [e0, e1, r1, r0] = corners.map((point) => new THREE.Vector3(...point));
+      const along = new THREE.Vector3().subVectors(e1, e0);
+      const eaveLength = along.length();
+      if (eaveLength < 3) continue;
+      along.normalize();
+      const up = new THREE.Vector3().subVectors(r0, e0);
+      const slope = up.clone().addScaledVector(along, -up.dot(along));
+      const slopeLength = slope.length();
+      if (slopeLength < 2.5) continue;
+      slope.normalize();
+      const normal = new THREE.Vector3().crossVectors(along, slope);
+      const flipped = normal.y < 0;
+      if (flipped) normal.negate();
+      const score = normal.z + Math.abs(normal.x) * 0.35;
+      if (score < 0.25 || (best && best.score >= score)) continue;
+      best = { score, e0, along, slope, normal, flipped, eaveLength, slopeLength,
+        r0u: new THREE.Vector3().subVectors(r0, e0).dot(along), r1u: new THREE.Vector3().subVectors(r1, e0).dot(along) };
+    }
+    if (!best) return null;
+    const { e0, along, slope, normal, flipped, eaveLength, slopeLength, r0u, r1u } = best;
+    const f0 = 0.55 / slopeLength;
+    const f1 = 1 - 0.45 / slopeLength;
+    if (f1 - f0 < 0.3) return null;
+    const left = (f) => r0u * f;
+    const right = (f) => eaveLength + (r1u - eaveLength) * f;
+    const uLeft = Math.max(left(f0), left(f1)) + 0.35;
+    const uRight = Math.min(right(f0), right(f1)) - 0.35;
+    let columns = Math.min(12, Math.floor((uRight - uLeft) / 1.02));
+    const rows = Math.min(3, Math.floor(((f1 - f0) * slopeLength) / 1.72));
+    columns = Math.max(2, Math.round(columns * (0.55 + 0.45 * deterministicUnit(seed + 131))));
+    if (rows < 1 || columns * rows < 4 || columns * 1.02 > uRight - uLeft) return null;
+    const width = columns * 1.02;
+    const height = rows * 1.72;
+    const u0 = (uLeft + uRight) / 2 - width / 2;
+    const s0 = f0 * slopeLength + ((f1 - f0) * slopeLength - height) * 0.35;
+    const at = (u, s) => e0.clone().addScaledVector(along, u0 + u).addScaledVector(slope, s0 + s).addScaledVector(normal, 0.09);
+    let quad = [[at(0, 0), 0, 0], [at(width, 0), width, 0], [at(width, height), width, height],
+      [at(0, 0), 0, 0], [at(width, height), width, height], [at(0, height), 0, height]];
+    if (flipped) quad = [quad[0], quad[2], quad[1], quad[3], quad[5], quad[4]];
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(quad.flatMap(([point]) => point.toArray()), 3));
+    geometry.setAttribute("uv", new THREE.Float32BufferAttribute(quad.flatMap(([, u, v]) => [u, v]), 2));
+    geometry.computeVertexNormals();
+    return asBuildingPart(geometry, { kind: SURFACE.solar, color: 0x223044 });
   }
 
   /**
@@ -3806,7 +4089,7 @@ export class GameWorld {
         size: [sizeU, tall, sizeV],
         position: [position.x, roofY + tall / 2, position.z],
         angle: frame.angle,
-        color: this.buildingColorVariant(facadeColor, id + 311 + index),
+        color: shadeColor(facadeColor, 0.92 + rand(313 + index) * 0.12),
       });
     }
     // Vents and AC units.
@@ -3829,16 +4112,16 @@ export class GameWorld {
    * Balconies on the long walls of apartment blocks, one per window column (or every other
    * column) and storey above the ground floor — aligned with the windows the facade shader draws.
    */
-  addBalconies(target, footprint, building, kind, facadeColor) {
+  addBalconies(target, footprint, building, style) {
     const id = building.id ?? 1;
     const rand = (salt) => deterministicUnit(id + salt);
     const winding = Math.sign(signedFootprintArea(footprint)) || 1;
-    const spacing = building.windowSpacing ?? (kind === "apartments" || kind === "office" ? 3.2 : 4.4);
-    const windowHeight = building.windowHeight ?? 1.1;
-    const floors = THREE.MathUtils.clamp(Math.floor(building.height / 3.1), 1, 10);
+    // The same window grid as the facade shader: equal cells, a window centred in each.
+    const storeyHeight = style.storey;
+    const floors = Math.max(1, Math.floor((building.height + 0.3) / storeyHeight));
     const everyOther = rand(211) < 0.45;
     const depth = 0.9 + rand(213) * 0.5;
-    const railingColor = [0x4a4f52, this.buildingColorVariant(facadeColor, id + 217), 0xd8d4c9, 0x6f7f86][Math.floor(rand(219) * 4)];
+    const railingColor = [0x4a4f52, style.accent ?? style.wall, 0xd8d4c9, 0x6f7f86, style.accent ?? 0x6f7f86][Math.floor(rand(219) * 5)];
     const slabColor = 0xbab6ac;
     const edges = footprint.map((a, index) => {
       const b = footprint[(index + 1) % footprint.length];
@@ -3851,23 +4134,26 @@ export class GameWorld {
       const outX = winding * dirZ;
       const outZ = winding * -dirX;
       const angle = -Math.atan2(dirZ, dirX);
-      const columns = Math.max(1, Math.floor((length - 2) / spacing));
-      const step = length / (columns + 1);
-      const width = Math.min(step * 0.85, 1.0 + 1.6);
-      for (let column = 1; column <= columns; column++) {
-        if (everyOther && column % 2 === 0) continue;
+      const columns = Math.max(1, Math.floor((length - 1) / style.spacing));
+      const cell = length / columns;
+      const width = Math.min(cell * 0.85, 2.8);
+      for (let column = 0; column < columns; column++) {
+        if (everyOther && column % 2 === 1) continue;
         for (let storey = 1; storey < floors; storey++) {
-          const middle = 1.65 + storey * 3.1;
-          if (middle + windowHeight / 2 >= building.height - 0.25 || count > 80) continue;
+          const middle = storey * storeyHeight + 0.9 + style.windowHeight / 2;
+          if (middle + style.windowHeight / 2 >= building.height - 0.2 || count > 80) continue;
           count++;
-          const floorY = storey * 3.1 + 0.2;
-          const cx = a.x + dirX * column * step;
-          const cz = a.z + dirZ * column * step;
+          const floorY = storey * storeyHeight + 0.02;
+          const cx = a.x + dirX * (column + 0.5) * cell;
+          const cz = a.z + dirZ * (column + 0.5) * cell;
           const at = (out) => [cx + outX * out, cz + outZ * out];
           const [sx, sz] = at(depth / 2);
-          target.push({ size: [width, 0.16, depth], position: [sx, floorY, sz], angle, color: slabColor });
+          // Local +z points into the wall when the footprint winds counter-clockwise: the slab
+          // has no face there, and the railings are just their two large sides.
+          const slabFaces = winding > 0 ? [0, 1, 2, 3, 5] : [0, 1, 2, 3, 4];
+          target.push({ size: [width, 0.16, depth], position: [sx, floorY, sz], angle, color: slabColor, faces: slabFaces });
           const [fx, fz] = at(depth - 0.03);
-          target.push({ size: [width, 1.0, 0.06], position: [fx, floorY + 0.58, fz], angle, color: railingColor });
+          target.push({ size: [width, 1.0, 0.06], position: [fx, floorY + 0.58, fz], angle, color: railingColor, faces: [4, 5] });
           for (const side of [-1, 1]) {
             const [px, pz] = at(depth / 2);
             target.push({
@@ -3875,38 +4161,12 @@ export class GameWorld {
               position: [px + dirX * side * (width / 2 - 0.03), floorY + 0.58, pz + dirZ * side * (width / 2 - 0.03)],
               angle,
               color: railingColor,
+              faces: [0, 1],
             });
           }
         }
       }
     }
-  }
-
-  /** Merges small box-shaped facade details (awnings, storefronts, roof seams) into one mesh. */
-  addBuildingDetails(details) {
-    const matrix = new THREE.Matrix4();
-    const quaternion = new THREE.Quaternion();
-    const up = new THREE.Vector3(0, 1, 0);
-    const unitScale = new THREE.Vector3(1, 1, 1);
-    const parts = details.map(({ size, position, angle, color }) => {
-      const geometry = new THREE.BoxGeometry(size[0], size[1], size[2]);
-      quaternion.setFromAxisAngle(up, angle);
-      matrix.compose(new THREE.Vector3(...position), quaternion, unitScale);
-      geometry.applyMatrix4(matrix);
-      colorizeGeometry(geometry, color);
-      return geometry;
-    });
-    const geometry = mergeGeometries(parts, false);
-    for (const part of parts) part.dispose();
-    if (!geometry) return;
-    const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      vertexColors: true,
-      roughness: 0.6,
-    }));
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    this.scene.add(mesh);
   }
 
   /**
@@ -3968,6 +4228,8 @@ export class GameWorld {
     const wallTriangles = [];
     const roofTri = (a, b, c) => roofTriangles.push([a, b, c]);
     const quad = (target, a, b, c, d) => target.push([a, b, c], [a, c, d]);
+    // Main roof planes as [eave start, eave end, ridge end, ridge start] (for solar panels).
+    const planes = [];
 
     // Eave corners (with overhang, slightly lower) and wall corners.
     const e = (u, v) => toVertex(u, v, eaveY - eaveDrop);
@@ -3985,6 +4247,7 @@ export class GameWorld {
       const highB = toVertex(u1, v1, ridgeY + o * slope);
       const high = toVertex(u0, v1, ridgeY + o * slope);
       quad(roofTriangles, low, lowB, highB, high);
+      planes.push([low, lowB, highB, high]);
       wallTriangles.push([w(minU, minV), w(minU, maxV), w(minU, maxV, ridgeY)]);
       wallTriangles.push([w(maxU, maxV), w(maxU, minV), w(maxU, maxV, ridgeY)]);
       quad(wallTriangles, w(minU, maxV), w(maxU, maxV), w(maxU, maxV, ridgeY), w(minU, maxV, ridgeY));
@@ -3998,6 +4261,10 @@ export class GameWorld {
       const dropBack = o * height / (maxV - ridgeV);
       quad(roofTriangles, toVertex(u0, v0, eaveY - dropFront), toVertex(u1, v0, eaveY - dropFront), r1, r0);
       quad(roofTriangles, r0, r1, toVertex(u1, v1, eaveY - dropBack), toVertex(u0, v1, eaveY - dropBack));
+      planes.push(
+        [toVertex(u0, v0, eaveY - dropFront), toVertex(u1, v0, eaveY - dropFront), r1, r0],
+        [toVertex(u1, v1, eaveY - dropBack), toVertex(u0, v1, eaveY - dropBack), r0, r1]
+      );
       wallTriangles.push([w(minU, minV), w(minU, ridgeV, ridgeY), w(minU, maxV)]);
       wallTriangles.push([w(maxU, maxV), w(maxU, ridgeV, ridgeY), w(maxU, minV)]);
       ridge = { a: toVertex(minU, ridgeV, ridgeY), b: toVertex(maxU, ridgeV, ridgeY) };
@@ -4032,6 +4299,7 @@ export class GameWorld {
       } else {
         quad(roofTriangles, corner(u0, v0), corner(u1, v0), r1, r0);
         quad(roofTriangles, r0, r1, corner(u1, v1), corner(u0, v1));
+        if (shape !== "pyramidal") planes.push([corner(u0, v0), corner(u1, v0), r1, r0], [corner(u1, v1), corner(u0, v1), r0, r1]);
         roofTri(corner(u0, v1), corner(u0, v0), r0);
         roofTri(corner(u1, v0), corner(u1, v1), r1);
       }
@@ -4045,7 +4313,7 @@ export class GameWorld {
     gables.setAttribute("uv", this.buildingUvAttribute(gablePositions));
     gables.setIndex(Array.from({ length: gablePositions.length / 3 }, (_, index) => index));
     gables.computeVertexNormals();
-    return { roof, gables, ridgeY, ridge, shape };
+    return { roof, gables, ridgeY, ridge, shape, planes };
   }
 
   /**
@@ -4071,7 +4339,7 @@ export class GameWorld {
       entry.roof.dispose();
       entry.gables.dispose();
     }
-    return { roof, gables, ridgeY: main.ridgeY, ridge: main.ridge, shape: main.shape };
+    return { roof, gables, ridgeY: main.ridgeY, ridge: main.ridge, shape: main.shape, planes: roofs.flatMap((entry) => entry.planes) };
   }
 
   /**
@@ -4135,52 +4403,6 @@ export class GameWorld {
     color.g = Math.min(1, color.g * palette[1] * brightness);
     color.b = Math.min(1, color.b * palette[2] * brightness);
     return color.getHex();
-  }
-
-  addChimneys(chimneys) {
-    const mesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(0.58, 1, 0.58),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 }),
-      chimneys.length
-    );
-    const dummy = new THREE.Object3D();
-    const color = new THREE.Color();
-    chimneys.forEach((chimney, index) => {
-      dummy.position.set(chimney.x, chimney.y, chimney.z);
-      dummy.scale.set(1, chimney.height, 1);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(index, dummy.matrix);
-      color.setHex(chimney.color);
-      mesh.setColorAt(index, color);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    this.scene.add(mesh);
-  }
-
-  addBuildingDoors(doors) {
-    const mesh = new THREE.InstancedMesh(
-      new THREE.BoxGeometry(0.9, 2.1, 0.14),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.82 }),
-      doors.length
-    );
-    const dummy = new THREE.Object3D();
-    const color = new THREE.Color();
-    doors.forEach((door, index) => {
-      dummy.position.set(door.x, door.y, door.z);
-      dummy.rotation.y = door.angle;
-      dummy.updateMatrix();
-      mesh.setMatrixAt(index, dummy.matrix);
-      color.setHex(door.color);
-      mesh.setColorAt(index, color);
-    });
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-    mesh.castShadow = false;
-    mesh.receiveShadow = true;
-    this.scene.add(mesh);
   }
 
   addGrass(areas) {
@@ -6280,11 +6502,10 @@ export class GameWorld {
    * Bell towers for churches: a square tower at the west end of the main axis (principal
    * component of the outline) with a pyramidal spire, merged into one mesh per tile.
    */
-  addChurchTowers(buildings) {
+  addChurchTowers(buildings, target) {
     const churches = buildings.filter((building) =>
       ["church", "cathedral", "chapel"].includes(building.kind) && building.points.length >= 4
     );
-    const geometries = [];
     for (const church of churches) {
       const footprint = church.points.map((point) => this.geoToLocal(point.lon, point.lat));
       const center = { x: 0, z: 0 };
@@ -6334,8 +6555,9 @@ export class GameWorld {
         pieces.push(geometry);
         return geometry;
       };
+      const style = this.buildingStyles?.get(church.id ?? 1);
       const tower = piece(new THREE.BoxGeometry(size, towerHeight, size).translate(0, towerHeight / 2, 0),
-        church.color ?? 0xc3b69e);
+        style?.wall ?? church.color ?? 0xc3b69e);
       piece(new THREE.BoxGeometry(size + 0.5, 0.45, size + 0.5).translate(0, towerHeight, 0), 0x8f8676);
       piece(new THREE.ConeGeometry(size * 0.72, spireHeight, 4, 1)
         .rotateY(Math.PI / 4)
@@ -6350,25 +6572,17 @@ export class GameWorld {
           .translate(0, towerHeight - size * 0.45, size / 2 + 0.04)
           .rotateY((side * Math.PI) / 2), 0xe9e3d0);
       }
+      const collider = tower.clone().rotateY(rotation).translate(towerX, base, towerZ).toNonIndexed();
       for (const geometry of pieces) {
-        geometry.deleteAttribute("uv");
         geometry.rotateY(rotation).translate(towerX, base, towerZ);
-        geometries.push(geometry.index ? geometry.toNonIndexed() : geometry);
+        target.push({ part: asBuildingPart(geometry, { kind: SURFACE.plain, color: 0xffffff, uv: false }), x: towerX, z: towerZ });
       }
-      const collider = tower.toNonIndexed();
       this.physics?.addTrimesh?.(
         new Float32Array(collider.attributes.position.array),
         Uint32Array.from({ length: collider.attributes.position.count }, (_, index) => index),
         { friction: 0.1, restitution: 0 }
       );
     }
-    if (!geometries.length) return;
-    const merged = mergeGeometries(geometries, false);
-    for (const geometry of geometries) geometry.dispose();
-    const mesh = new THREE.Mesh(merged, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.82 }));
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    this.scene.add(mesh);
   }
 
   /**
@@ -6376,7 +6590,7 @@ export class GameWorld {
    * attributes the facade shader needs: metres along the wall and up (uv), wall length,
    * per-building seed and flags, and window layout parameters.
    */
-  buildWallGeometry(footprint, building, color, kind) {
+  buildWallGeometry(footprint, building, style, kind) {
     const holes = (building.holes ?? [])
       .map((hole) => hole.map((point) => this.geoToLocal(point.lon, point.lat)))
       .map((ring) => {
@@ -6389,39 +6603,24 @@ export class GameWorld {
     const base = 0.03;
     // A parapet raises the walls above the flat roof; windows still follow `height`.
     const top = height + 0.03 + (building.parapet ?? 0);
-    const material = String(building.buildingMaterial ?? "").toLowerCase();
-    const style = material === "brick"
-      ? 1
-      : material === "wood"
-        ? 2
-        : !material && kind === "apartments" && height >= 11 && deterministicUnit((building.id ?? 1) + 5) > 0.35
-          ? 3
-          : 0;
-    const windows = building.windows !== false && !NO_WINDOW_KINDS.has(kind);
-    let doorEdge = -1;
-    if (RESIDENTIAL_KINDS.has(kind) && height >= 4) {
-      let longest = 0;
-      footprint.forEach((a, edge) => {
-        const b = footprint[(edge + 1) % footprint.length];
-        const length = Math.hypot(b.x - a.x, b.z - a.z);
-        if (length > longest) {
-          longest = length;
-          doorEdge = edge;
-        }
-      });
-    }
+    const windows = style.windows && (style.archetype === "industrial" || !NO_WINDOW_KINDS.has(kind));
+    let longestEdge = -1;
+    let longest = 0;
+    footprint.forEach((a, edge) => {
+      const b = footprint[(edge + 1) % footprint.length];
+      const length = Math.hypot(b.x - a.x, b.z - a.z);
+      if (length > longest) {
+        longest = length;
+        longestEdge = edge;
+      }
+    });
+    const doorEdge = RESIDENTIAL_KINDS.has(kind) && height >= 4 && !style.shopfront ? longestEdge : -1;
     const seed = Math.floor(deterministicUnit(building.id ?? 1) * 997);
-    const spacing = building.windowSpacing ?? (kind === "apartments" || kind === "office" ? 3.2 : 4.4);
-    const windowWidth = building.windowWidth ?? 0.95;
-    const windowHeight = building.windowHeight ?? 1.1;
-    const rgb = new THREE.Color(color);
 
     const positions = [];
     const normals = [];
     const uvs = [];
-    const colors = [];
     const facade = [];
-    const windowParams = [];
     rings.forEach((ring, ringIndex) => {
       for (let edge = 0; edge < ring.length; edge++) {
         const a = ring[edge];
@@ -6440,7 +6639,13 @@ export class GameWorld {
           nx = -nx;
           nz = -nz;
         }
-        const flags = style + (windows ? 4 : 0) + (ringIndex === 0 && edge === doorEdge ? 8 : 0);
+        const outer = ringIndex === 0;
+        const flags = style.material +
+          (windows ? 8 : 0) +
+          (outer && edge === doorEdge ? 16 : 0) +
+          (inside ? 32 : 0) +
+          (outer && style.shopfront && length >= Math.max(5, longest * 0.5) ? 128 : 0) +
+          (outer && style.gate && edge === longestEdge && length >= 8 ? 256 : 0);
         const corners = [
           [a.x, base, a.z, 0],
           [b.x, base, b.z, length],
@@ -6454,9 +6659,7 @@ export class GameWorld {
           positions.push(x, y, z);
           normals.push(nx, 0, nz);
           uvs.push(t, y);
-          colors.push(rgb.r, rgb.g, rgb.b);
           facade.push(t, length, seed, flags);
-          windowParams.push(spacing, windowWidth, windowHeight, height);
         }
       }
     });
@@ -6465,9 +6668,8 @@ export class GameWorld {
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
     geometry.setAttribute("normal", new THREE.Float32BufferAttribute(normals, 3));
     geometry.setAttribute("uv", new THREE.Float32BufferAttribute(uvs, 2));
-    geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
     geometry.setAttribute("facade", new THREE.Float32BufferAttribute(facade, 4));
-    geometry.setAttribute("windowParams", new THREE.Float32BufferAttribute(windowParams, 4));
+    this.setFacadeConstants(geometry, style, height);
     return geometry;
   }
 
@@ -6643,8 +6845,7 @@ export class GameWorld {
    * Castle (`historic=castle`): round towers with conical slate roofs on the outermost
    * convex corners of the outline, well apart from each other.
    */
-  addCastleTowers(buildings) {
-    const parts = [];
+  addCastleTowers(buildings, target) {
     for (const castle of buildings) {
       if (castle.historic !== "castle" && castle.kind !== "castle") continue;
       const footprint = castle.points.map((point) => this.geoToLocal(point.lon, point.lat));
@@ -6671,7 +6872,7 @@ export class GameWorld {
           chosen.push(corner);
         }
       }
-      const facadeColor = this.buildingColorVariant(castle.color ?? 0xd9cfb8, castle.id ?? 1);
+      const facadeColor = this.buildingStyles?.get(castle.id ?? 1)?.wall ?? castle.color ?? 0xd9cfb8;
       for (const { point } of chosen) {
         if (!this.isInTile(point.x, point.z)) continue;
         const radius = 2.8;
@@ -6682,13 +6883,11 @@ export class GameWorld {
           [new THREE.ConeGeometry(radius + 0.35, radius * 2.6, 16).translate(0, height + 0.2 + radius * 1.3, 0), 0x46505a],
           [new THREE.SphereGeometry(0.25, 8, 6).translate(0, height + radius * 2.6 + 0.35, 0), 0xc9a646],
         ];
+        const collider = pieces[0][0].clone().translate(point.x, castleBase, point.z).toNonIndexed();
         for (const [geometry, color] of pieces) {
-          geometry.deleteAttribute("uv");
-          colorizeGeometry(geometry, color);
           geometry.translate(point.x, castleBase, point.z);
-          parts.push(geometry.index ? geometry.toNonIndexed() : geometry);
+          target.push({ part: asBuildingPart(geometry, { kind: SURFACE.plain, color, uv: false }), x: point.x, z: point.z });
         }
-        const collider = pieces[0][0].index ? pieces[0][0].toNonIndexed() : pieces[0][0];
         this.physics?.addTrimesh?.(
           new Float32Array(collider.attributes.position.array),
           Uint32Array.from({ length: collider.attributes.position.count }, (_, index) => index),
@@ -6696,12 +6895,6 @@ export class GameWorld {
         );
       }
     }
-    if (!parts.length) return;
-    const mesh = new THREE.Mesh(mergeGeometries(parts, false), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8 }));
-    for (const part of parts) part.dispose();
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    this.scene.add(mesh);
   }
 
   /** Chain-link fence panel: vertical quads with UVs in metres (u along, v up). */
