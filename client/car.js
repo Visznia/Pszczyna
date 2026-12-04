@@ -24,7 +24,8 @@ function createContactShadowTexture() {
   return texture;
 }
 
-const vehicleModelUrl = new URL("../models/vehicles/yellow-cab.glb", import.meta.url).href;
+//const vehicleModelUrl = new URL("../models/vehicles/yellow-cab.glb", import.meta.url).href;
+const vehicleModelUrl = new URL("../models/vehicles/sline.glb", import.meta.url).href;
 
 // Rapier collision groups (membership << 16 | filter). The ground (terrain heightfields,
 // bridge decks) is not collided with: the car stands on the surface height through its
@@ -56,7 +57,9 @@ export class Car {
     /**
      * Player-adjustable driving options (settings panel). Multipliers scale the values from
      * game.json; `speedLimit` is km/h (0 = off); `handbrakeSlide` 0…1 is how much rear grip
-     * the handbrake takes away; `stability` turns on the ESP-style assist.
+     * the handbrake takes away; `stability` turns on the ESP-style assist; `countersteer` 0…1
+     * turns the front wheels into a slide by themselves and guards against spinning out;
+     * `driveBias` 0…1 is the share of the engine's force on the rear wheels.
      */
     this.assists = {
       power: 1,
@@ -66,6 +69,8 @@ export class Car {
       steeringReturn: 1,
       handbrakeSlide: 1 - (config.handbrakeRearGrip ?? 0.3),
       stability: false,
+      countersteer: config.countersteerAssist ?? 1,
+      driveBias: config.rearDriveShare ?? 0.85,
       speedLimit: 0,
       bodyMotion: 1,
     };
@@ -231,6 +236,9 @@ export class Car {
     this.steeringAngle = 0;
     this.throttle = 0;
     this.brake = 0;
+    this.handbrake = 0;
+    this.longitudinalAcceleration = 0;
+    this.rearSlip = 0;
     this.bodyRoll = 0;
     this.bodyPitch = 0;
     this.lastGround = undefined;
@@ -266,11 +274,16 @@ export class Car {
    * brakes, aerodynamic drag (∝ v²), rolling resistance and engine braking. Throttle and
    * brake ramp in and out instead of switching instantly.
    *
-   * Lateral: a bicycle model with tyre slip angles. Each axle produces a cornering force
-   * (−Cα·α, capped by μ·load on that axle); together they accelerate the car sideways and
-   * turn it through the yaw moment and inertia, so the car settles into a turn, can under-
-   * or oversteer, and slides with the handbrake (rear grip drops). Below a few m/s slip angles
-   * are ill-defined, so the model blends into kinematic steering (v·tanδ / wheelbase).
+   * Lateral: a bicycle model with tyre slip angles. Each axle's side force follows a tyre
+   * curve (rising with the slip angle to a peak of μ·load, then easing down to a sliding
+   * level), limited further by what the axle's drive or brake force uses of its grip
+   * (friction circle). Load shifts between the axles with acceleration. Together the forces
+   * accelerate the car sideways and turn it through the yaw moment and inertia, so it settles
+   * into a turn, can under- or oversteer, and drifts: on the handbrake (locked rear), after a
+   * lift or a brake in a turn (rear unloaded) or on the throttle (the rear-biased drive eats
+   * the rear's side grip). Countersteer assist and a spin guard keep a slide catchable.
+   * Below a few m/s slip angles are ill-defined, so the model blends into kinematic steering
+   * (v·tanδ / wheelbase).
    *
    * Vertical: the body is held above the surface under its four wheels by a damped spring
    * (suspension) instead of resting on the ground colliders; the grade under the wheels pulls
@@ -397,8 +410,13 @@ export class Car {
         drive = this.throttle * engineForce * THREE.MathUtils.clamp((maxSpeed - vx) / 2, 0, 1);
       }
     }
-    // Traction control (part of the stability assist): less power while the car slides.
-    if (assists.stability && drive > 0 && Math.abs(Math.atan2(vy, Math.max(vx, 0.5))) > 0.12) drive *= 0.5;
+    // Body slip (drift) angle: between where the car points and where it goes.
+    const travel = Math.max(Math.abs(vx), 0.5);
+    const driftAngle = vx > 0 ? Math.atan2(vy, travel) : 0;
+    // Traction control (part of the stability assist): less power once the car slides.
+    if (assists.stability && drive > 0) {
+      drive *= 1 - 0.6 * THREE.MathUtils.smoothstep(Math.abs(driftAngle), 0.12, 0.3);
+    }
     const direction = Math.sign(vx);
     const rolling = Math.min(1, speed / 0.5);
     let resist = -direction * (
@@ -406,32 +424,90 @@ export class Car {
       (config.rollingResistance ?? 0.013) * mass * gravity * rolling +
       (this.throttle < 0.05 ? (config.engineBraking ?? 450) * rolling : 0)
     );
+    // The handbrake engages quickly and lets go a little slower, so a slide ends smoothly.
+    this.handbrake = ramp(this.handbrake ?? 0, handbrake ? 1 : 0, config.handbrakeRise ?? 12, config.handbrakeFall ?? 5);
     let brakeForce = -direction * this.brake * (config.brakeForce ?? 9500) * assists.brakes;
-    if (handbrake) brakeForce -= direction * (config.handbrakeForce ?? 4500) * rolling;
+    let handbrakeForce = -direction * (config.handbrakeForce ?? 4500) * rolling * this.handbrake;
     // Brakes and resistance only slow the car down, they never push it backwards.
-    const stopping = brakeForce + resist;
+    const stopping = brakeForce + handbrakeForce + resist;
     if (Math.abs(stopping) * dt / mass > speed) {
       const scale = (speed * mass / dt) / Math.abs(stopping);
       brakeForce *= scale;
+      handbrakeForce *= scale;
       resist *= scale;
     }
-    const tractionLimit = grip * mass * gravity;
+
+    // --- axle loads: weight shifts back under throttle, forward under braking -------------
+    const staticFront = (mass * gravity * rear) / wheelbase;
+    const staticRear = (mass * gravity * front) / wheelbase;
+    const transfer = THREE.MathUtils.clamp(
+      mass * (this.longitudinalAcceleration ?? 0) * (config.centerOfMassHeight ?? 0.45) / wheelbase,
+      -staticRear * 0.4,
+      staticFront * 0.4
+    );
+    const frontLoad = staticFront - transfer;
+    const rearLoad = staticRear + transfer;
+
+    // --- longitudinal force per axle and what it leaves for cornering (friction circle) ----
+    const rearDrive = THREE.MathUtils.clamp(assists.driveBias ?? config.rearDriveShare ?? 0.85, 0, 1);
+    const brakeBias = config.brakeBiasFront ?? 0.65;
+    const frontDemand = drive * (1 - rearDrive) + brakeForce * brakeBias;
+    const rearDemand = drive * rearDrive + brakeForce * (1 - brakeBias);
+    const frontCapacity = grip * frontLoad;
+    const rearCapacity = grip * rearLoad;
+    const frontFx = THREE.MathUtils.clamp(frontDemand, -frontCapacity, frontCapacity);
+    const rearFx = THREE.MathUtils.clamp(rearDemand, -rearCapacity, rearCapacity);
+    // A spinning or locked tyre keeps only a part of its side grip.
+    const spinGrip = config.wheelspinSideGrip ?? 0.5;
+    const sideShare = (demand, capacity) =>
+      Math.max(spinGrip, Math.sqrt(Math.max(0, 1 - (demand / capacity) ** 2)));
+    // Rear tyres already sliding sideways spin up easily: throttle in a slide keeps the rear
+    // loose (and holds the drift), lifting off lets it grip again.
+    const rearPeakSlip = (2 * grip * staticRear) / (config.corneringStiffnessRear ?? 84000);
+    const rearSliding = THREE.MathUtils.smoothstep(Math.abs(this.rearSlip ?? 0) / rearPeakSlip, 1, 2.5);
+    const rearDriveUse = rearDemand > 0 ? rearDemand * (1 + (config.driftThrottleGain ?? 0.5) * rearSliding) : rearDemand;
+    // The locked rear wheels slide (handbrakeSlide = how much side grip they lose); the
+    // handbrake's own braking is part of that, not of the friction circle.
+    const slide = THREE.MathUtils.clamp(assists.handbrakeSlide, 0, 0.95) * this.handbrake;
+    const frontSide = frontCapacity * sideShare(frontDemand, frontCapacity);
+    const rearSide = rearCapacity * sideShare(rearDriveUse, rearCapacity) * (1 - slide);
+    let rearHandbrake = THREE.MathUtils.clamp(handbrakeForce, -rearCapacity, rearCapacity);
+    if (Math.abs(rearFx + rearHandbrake) > rearCapacity) rearHandbrake = Math.sign(rearHandbrake) * Math.max(0, rearCapacity - Math.abs(rearFx));
+
     // Gravity along the grade. Standing still without the pedals the car holds (auto hold).
     let slopeForce = -mass * gravityAcceleration * grade / Math.sqrt(1 + grade * grade);
     if (!forwardKey && !backwardKey) slopeForce *= THREE.MathUtils.smoothstep(speed, 0.3, 1.2);
     const longitudinal = onGround
-      ? THREE.MathUtils.clamp(drive + brakeForce, -tractionLimit, tractionLimit) + resist + slopeForce
+      ? frontFx + rearFx + rearHandbrake + resist + slopeForce
       : -direction * (config.dragCoefficient ?? 0.42) * vx * vx;
 
     // --- steering ------------------------------------------------------------------------
     const steeringInput = (left ? 1 : 0) - (right ? 1 : 0);
-    const maxSteeringAngle = (config.maxSteeringAngle ?? 0.58) /
-      (1 + (speed * speed) / (config.steeringSpeedFalloff ?? 300));
-    const targetSteeringAngle = steeringInput * maxSteeringAngle;
-    // Self-centring is quicker than turning in, as with a real steering rack.
-    const steeringRate = steeringInput === 0 || Math.sign(targetSteeringAngle - this.steeringAngle) !== Math.sign(this.steeringAngle)
-      ? (config.steeringReturnRate ?? 4.5) * assists.steeringReturn
-      : (config.steeringRate ?? 2.6) * assists.steering;
+    const fullLock = config.maxSteeringAngle ?? 0.58;
+    const maxSteeringAngle = fullLock / (1 + (speed * speed) / (config.steeringSpeedFalloff ?? 300));
+    // Countersteer assist: while the car slides, the front wheels turn towards where the car
+    // is going (as self-aligning torque does) and the keys steer relative to that. Up to full
+    // lock, since a drift needs more countersteer than the speed-limited angle allows.
+    const countersteer = THREE.MathUtils.clamp(assists.countersteer ?? config.countersteerAssist ?? 1, 0, 1);
+    const sliding = vx > 0 ? THREE.MathUtils.smoothstep(Math.abs(driftAngle), 0.06, 0.22) : 0;
+    const driftLock = Math.max(fullLock, config.countersteerLock ?? 0.75);
+    const alignSteer = vx > 0
+      ? THREE.MathUtils.clamp(Math.atan2(vy + front * yawRate, travel), -driftLock, driftLock)
+      : 0;
+    const assistSteer = alignSteer * countersteer * sliding;
+    const steerLimit = THREE.MathUtils.lerp(fullLock, driftLock, sliding);
+    const targetSteeringAngle = THREE.MathUtils.clamp(
+      assistSteer + steeringInput * maxSteeringAngle,
+      -steerLimit,
+      steerLimit
+    );
+    // Self-centring is quicker than turning in, as with a real steering rack; in a slide the
+    // wheels swing into the countersteer that fast too.
+    const centring = steeringInput === 0 ||
+      Math.sign(targetSteeringAngle - this.steeringAngle) !== Math.sign(this.steeringAngle);
+    const steeringRate = centring
+      ? (config.steeringReturnRate ?? 4.5) * assists.steeringReturn * (1 + sliding * countersteer)
+      : (config.steeringRate ?? 2.6) * assists.steering * (1 + sliding * countersteer * 0.5);
     this.steeringAngle += THREE.MathUtils.clamp(
       targetSteeringAngle - this.steeringAngle,
       -steeringRate * dt,
@@ -445,44 +521,61 @@ export class Car {
       -(grip * gravity) / Math.max(speed, 1),
       (grip * gravity) / Math.max(speed, 1)
     );
-    const kinematicLateral = THREE.MathUtils.clamp(-vy * mass * (config.lowSpeedGrip ?? 8), -tractionLimit, tractionLimit);
+    const kinematicLateral = THREE.MathUtils.clamp(-vy * mass * (config.lowSpeedGrip ?? 8), -grip * mass * gravity, grip * mass * gravity);
 
-    const frontLoad = (mass * gravity * rear) / wheelbase;
-    const rearLoad = (mass * gravity * front) / wheelbase;
-    const slide = THREE.MathUtils.clamp(assists.handbrakeSlide, 0, 0.95);
-    const rearGripScale = handbrake ? 1 - slide : 1;
-    const frontStiffness = config.corneringStiffnessFront ?? 70000;
-    const rearStiffness = (config.corneringStiffnessRear ?? 80000) * (handbrake ? 1 - slide * 0.7 : 1);
-    const travel = Math.max(speed, 0.5);
-    const slipFront = Math.atan2(vy + front * yawRate, travel) - steer * direction;
-    const slipRear = Math.atan2(vy - rear * yawRate, travel);
-    const forceFront = THREE.MathUtils.clamp(-frontStiffness * slipFront, -grip * frontLoad, grip * frontLoad);
-    const forceRear = THREE.MathUtils.clamp(
-      -rearStiffness * slipRear,
-      -grip * rearLoad * rearGripScale,
-      grip * rearLoad * rearGripScale
-    );
+    // Tyre side force: rises with the slip angle to a peak (at peakSlip, where the initial
+    // slope equals the cornering stiffness), then eases down to slideGrip of the peak at
+    // slideSlip and stays there. A slide past the peak keeps most of the grip, so it can be
+    // held with throttle and countersteer, and grip comes back gently on the way out. The
+    // rear keeps a little more than the front: with both axles sliding, the car turns back
+    // towards where it goes (a slide without throttle ends by itself) instead of spinning.
+    const slideGripFront = config.tireSlideGripFront ?? 0.75;
+    const slideGripRear = config.tireSlideGripRear ?? 0.85;
+    const slideSlip = config.tireSlideSlip ?? 0.5;
+    const peakFront = (2 * grip * staticFront) / (config.corneringStiffnessFront ?? 98000);
+    const peakRear = rearPeakSlip;
+    const tyre = (slip, peak, capacity, slideGrip) => {
+      const x = Math.abs(slip) / peak;
+      const shape = x < 1
+        ? x * (2 - x)
+        : 1 - (1 - slideGrip) * THREE.MathUtils.smoothstep(Math.abs(slip), peak, Math.max(slideSlip, peak * 1.5));
+      return -Math.sign(slip) * capacity * shape;
+    };
+    const axleForces = (yaw) => {
+      const slipF = Math.atan2(vy + front * yaw, travel) - steer * direction;
+      const slipR = Math.atan2(vy - rear * yaw, travel);
+      return [tyre(slipF, peakFront, frontSide, slideGripFront), tyre(slipR, peakRear, rearSide, slideGripRear)];
+    };
+    const [forceFront, forceRear] = axleForces(yawRate);
     const dynamicLateral = forceFront * Math.cos(steer) + forceRear;
     const yawInertia = config.yawInertia ?? mass * front * rear;
     // Integrated in a few sub-steps: the yaw ODE is stiff at high cornering stiffness.
     let dynamicYaw = yawRate;
     const subSteps = 4;
     for (let index = 0; index < subSteps; index++) {
-      const slipF = Math.atan2(vy + front * dynamicYaw, travel) - steer * direction;
-      const slipR = Math.atan2(vy - rear * dynamicYaw, travel);
-      const fF = THREE.MathUtils.clamp(-frontStiffness * slipF, -grip * frontLoad, grip * frontLoad);
-      const fR = THREE.MathUtils.clamp(-rearStiffness * slipR, -grip * rearLoad * rearGripScale, grip * rearLoad * rearGripScale);
+      const [fF, fR] = axleForces(dynamicYaw);
       dynamicYaw += ((front * fF * Math.cos(steer) - rear * fR) / yawInertia) * (dt / subSteps);
     }
 
-    // Stability assist: when the car rotates faster than the steering asks for (oversteer),
-    // brake that rotation back towards the kinematic yaw rate. The handbrake overrides it.
-    if (assists.stability && !handbrake && Math.abs(dynamicYaw) > Math.abs(kinematicYaw) + 0.05) {
-      dynamicYaw = THREE.MathUtils.lerp(dynamicYaw, kinematicYaw, 1 - Math.exp(-dt * 8));
+    // Stability assist (ESP): a small slip angle is left alone; past it, the rotation beyond
+    // what the steering asks for is braked back. The handbrake overrides it.
+    if (assists.stability && this.handbrake < 0.5 && Math.abs(dynamicYaw) > Math.abs(kinematicYaw) + 0.05) {
+      const strength = THREE.MathUtils.smoothstep(Math.abs(driftAngle), 0.05, 0.16);
+      dynamicYaw = THREE.MathUtils.lerp(dynamicYaw, kinematicYaw, 1 - Math.exp(-dt * 8 * strength));
+    }
+    // Spin guard (scaled with the countersteer assist): past maxDriftAngle, rotation that would
+    // open the drift further is damped, so an overcooked slide does not snap into a spin.
+    const guardAngle = config.maxDriftAngle ?? 0.6;
+    if (countersteer > 0 && Math.abs(driftAngle) > guardAngle && dynamicYaw * driftAngle < 0) {
+      const excess = THREE.MathUtils.clamp((Math.abs(driftAngle) - guardAngle) / 0.35, 0, 1);
+      dynamicYaw *= 1 - countersteer * excess * (1 - Math.exp(-dt * 10));
     }
 
-    // Reversing and crawling use the kinematic model; the tyre model takes over from ~3–6 m/s.
-    const blend = vx > 0 ? THREE.MathUtils.smoothstep(vx, 3, 6) : 0;
+    // Reversing and crawling use the kinematic model; the tyre model takes over from a walk.
+    // The blend follows the whole ground speed, so a car sliding sideways stays in the tyre
+    // model instead of snapping to the kinematic grip.
+    const groundSpeedFlat = Math.hypot(vx, vy);
+    const blend = vx > 0 ? THREE.MathUtils.smoothstep(groundSpeedFlat, 2.5, 5) : 0;
     // In the air the tyres do nothing: the car keeps its spin and drifts on.
     if (onGround) yawRate = THREE.MathUtils.lerp(kinematicYaw, dynamicYaw, blend);
     const lateral = onGround ? THREE.MathUtils.lerp(kinematicLateral, dynamicLateral, blend) : 0;
@@ -499,12 +592,20 @@ export class Car {
     // --- body motion for the visuals (roll in turns, pitch under throttle/brakes) ----------
     const lateralAcceleration = THREE.MathUtils.clamp(vx * yawRate, -12, 12);
     const longitudinalAcceleration = THREE.MathUtils.clamp(longitudinal / mass, -12, 12);
+    // Weight transfer for the next step lags the acceleration a little (the body pitches).
+    this.longitudinalAcceleration = THREE.MathUtils.lerp(
+      this.longitudinalAcceleration ?? 0,
+      onGround ? (frontFx + rearFx + rearHandbrake + resist) / mass : 0,
+      1 - Math.exp(-dt / 0.12)
+    );
     const settle = 1 - Math.exp(-dt * 7);
     this.bodyRoll = (this.bodyRoll ?? 0) +
       (-lateralAcceleration * (config.bodyRoll ?? 0.006) * assists.bodyMotion - (this.bodyRoll ?? 0)) * settle;
     this.bodyPitch = (this.bodyPitch ?? 0) +
       (longitudinalAcceleration * (config.bodyPitch ?? 0.005) * assists.bodyMotion - (this.bodyPitch ?? 0)) * settle;
-    this.slipAngle = blend > 0 ? Math.atan2(vy, travel) : 0;
+    this.slipAngle = blend > 0 ? driftAngle : 0;
+    this.rearSlip = blend > 0 ? Math.atan2(vy - rear * yawRate, travel) : 0;
+    this.wheelspin = rearDriveUse > rearCapacity;
 
     const horizontalSpeed = Math.hypot(velocity.x, velocity.z);
     for (const wheel of this.wheels ?? []) {
@@ -566,6 +667,18 @@ export class Car {
     const gear = speedKmh < 1
       ? "N"
       : longitudinal < 0 ? "R" : speedKmh < 55 ? "D1" : speedKmh < 100 ? "D2" : "D3";
-    return { speedKmh, gear };
+    const driftAngle = this.slipAngle ?? 0;
+    return {
+      speedKmh,
+      gear,
+      // Body slip angle in degrees (positive: sliding to the left) and whether it is a drift.
+      driftAngle: driftAngle * 180 / Math.PI,
+      drifting: Math.abs(driftAngle) > 0.15 && speedKmh > 15,
+      yawRate: this.body.angvel().y,
+      steering: this.steeringAngle,
+      throttle: this.throttle ?? 0,
+      handbrake: this.handbrake ?? 0,
+      wheelspin: Boolean(this.wheelspin),
+    };
   }
 }

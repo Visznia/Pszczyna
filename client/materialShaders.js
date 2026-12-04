@@ -140,11 +140,21 @@ function wet(shader) {
  * Grass ground: breaks texture tiling with a second, rotated and scaled sample blended by
  * noise, and adds large dry/lush patches in world space. Gets darker when wet.
  */
-function ground(shader) {
+function ground(shader, material) {
   bindUniforms(shader);
   shader.vertexShader = WORLD_POSITION_VARYING.vertexHead + replace(
     shader.vertexShader, "#include <begin_vertex>", WORLD_POSITION_VARYING.vertexBody
   );
+  // shaderParams.depthDrop (a tile's ground): depth is written as if the surface lay that many
+  // metres lower, so ground layers painted on it (no depth writes) and ditches pass the test
+  // while a hill still hides what lies behind it.
+  const depthDrop = Number(material?.userData?.shaderParams?.depthDrop);
+  if (depthDrop > 0) {
+    shader.vertexShader = replace(shader.vertexShader, "#include <project_vertex>", /* glsl */ `
+      vec4 pszDropClip = projectionMatrix * vec4(mvPosition.xyz - ${depthDrop.toFixed(3)} * (viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz, 1.0);
+      gl_Position.z = pszDropClip.z / pszDropClip.w * gl_Position.w;
+    `);
+  }
   shader.fragmentShader = "varying vec3 vPszWorld;\n" + replace(
     shader.fragmentShader,
     "#include <map_fragment>",
@@ -1070,7 +1080,27 @@ function treeImpostor(shader, material) {
   `, "before");
 }
 
-const PATCHES = { wet, ground, field, building, lamp, lightPool, treeWind, treeWindDepth, crownWind, grassBlades, flowers, impostor, treeImpostor };
+/**
+ * Alpha-tested fence infill (chain link, pickets, bar panels). Thin wires and bars average
+ * away in the mipmaps, so a plain alpha test drops them a few metres off and only the posts
+ * remain. Near, the averaged alpha is boosted per mip level to keep the wires solid; further
+ * off it is compared with a screen-space dither instead, so the fence keeps its real coverage
+ * (a chain-link fence fades to a light haze, a picket fence stays mostly solid).
+ */
+function fence(shader) {
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <map_fragment>", /* glsl */ `
+    #ifdef USE_MAP
+      vec2 pszTexels = vMapUv * vec2(textureSize(map, 0));
+      float pszLod = max(0.0, 0.5 * log2(max(dot(dFdx(pszTexels), dFdx(pszTexels)), dot(dFdy(pszTexels), dFdy(pszTexels)))));
+      float pszFar = smoothstep(1.5, 3.5, pszLod);
+      float pszDither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+      float pszAlpha = diffuseColor.a * mix(1.0 + pszLod * 0.35, 1.25, pszFar);
+      diffuseColor.a = pszAlpha >= mix(0.5, pszDither, pszFar) ? 1.0 : 0.0;
+    #endif
+  `);
+}
+
+const PATCHES = { wet, ground, field, building, fence, lamp, lightPool, treeWind, treeWindDepth, crownWind, grassBlades, flowers, impostor, treeImpostor };
 
 /** Idempotently installs the shader extension named by `material.userData.shader`. */
 export function applyMaterialShader(material) {

@@ -313,12 +313,53 @@ function panelFence() {
   return { map: toTexture(data.albedo, data.size, { srgb: true }) };
 }
 
+/**
+ * Washed gravel (opaska, garden beds), one tile = 1 m (UVs in metres): rounded pebbles of a
+ * few centimetres in mixed light tones, dark gaps between them.
+ */
+function gravel() {
+  const cells = 40;
+  const data = generate((u, v) => {
+    const x = u * cells;
+    const y = v * cells;
+    const cx = Math.floor(x);
+    const cy = Math.floor(y);
+    let nearest = Infinity;
+    let second = Infinity;
+    let id = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const gx = (cx + dx + cells) % cells;
+        const gy = (cy + dy + cells) % cells;
+        const px = cx + dx + 0.15 + hash(gx, gy, 71) * 0.7;
+        const py = cy + dy + 0.15 + hash(gx, gy, 73) * 0.7;
+        const d = Math.hypot(x - px, y - py);
+        if (d < nearest) {
+          second = nearest;
+          nearest = d;
+          id = gx * 131 + gy;
+        } else if (d < second) second = d;
+      }
+    }
+    // Distance to the border between two pebbles: rounded tops, dark joints.
+    const border = second - nearest;
+    const dome = Math.min(1, border / 0.35);
+    const tone = 0.62 + hash(id, 1, 75) * 0.3;
+    const warm = hash(id, 2, 77);
+    const tint = warm < 0.3 ? [1.04, 0.98, 0.9] : warm > 0.8 ? [0.93, 0.95, 1] : [1, 1, 1];
+    const value = tone * (0.45 + 0.55 * Math.sqrt(dome));
+    return grey(value, 0.75 + (1 - dome) * 0.2, Math.sqrt(dome), tint);
+  }, 256);
+  return textureSet(data, 2.5, 1);
+}
+
 export function createTextureLibrary() {
   const road = asphalt();
   const pavers = paving();
   const facade = plaster();
   const roof = roofTiles();
   const grass = lawn();
+  const stones = gravel();
   return {
     lawn: grass.map,
     lawnNormal: grass.normalMap,
@@ -335,6 +376,9 @@ export function createTextureLibrary() {
     roof: roof.map,
     roofNormal: roof.normalMap,
     roofRough: roof.roughnessMap,
+    gravel: stones.map,
+    gravelNormal: stones.normalMap,
+    gravelRough: stones.roughnessMap,
     fence: chainLink().map,
     fencePicket: picketFence().map,
     fencePanel: panelFence().map,
@@ -345,5 +389,5 @@ export function createTextureLibrary() {
 export const TEXTURE_NAMES = [
   "road", "roadNormal", "roadRough", "paving", "pavingNormal", "pavingRough",
   "facade", "facadeNormal", "facadeRough", "roof", "roofNormal", "roofRough", "fence", "fencePicket", "fencePanel",
-  "lawn", "lawnNormal", "lawnRough",
+  "lawn", "lawnNormal", "lawnRough", "gravel", "gravelNormal", "gravelRough",
 ];

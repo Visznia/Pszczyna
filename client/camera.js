@@ -9,19 +9,19 @@ const lookAt = new THREE.Vector3();
 export class FollowCamera {
   constructor(domElement, target, config = {}) {
     this.camera = new THREE.PerspectiveCamera(
-      config.fieldOfView ?? 60,
+      config.fieldOfView ?? 50,
       innerWidth / innerHeight,
       config.near ?? 0.1,
       config.far ?? 2500
     );
     this.target = target;
-    this.distance = config.distance ?? 9;
-    this.height = config.height ?? 4.2;
+    this.distance = config.distance ?? 6;
+    this.height = config.height ?? 2;
     this.position = this.camera.position;
     /** "chase" (behind the car), "far" (wider chase view) or "hood" (driver's view over the bonnet). */
     this.mode = "chase";
     /** 0 = rigidly attached, 1 = lazy, lagging camera. */
-    this.smoothing = 0.5;
+    this.smoothing = 0.3;
     /** Called with the new distance when the mouse wheel zooms. */
     this.onZoom = null;
     this.bindControls(domElement);

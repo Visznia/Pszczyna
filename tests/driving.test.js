@@ -94,6 +94,41 @@ test("handbrake turn makes the rear slide (large slip angle) and the car stays c
   assert.ok(Math.abs(car.body.angvel().y) < 0.3, "car keeps spinning after the handbrake");
 });
 
+test("a handbrake drift at roundabout speed holds on throttle and steering, and ends when released", () => {
+  const { car, run } = createCar();
+  run(2.3, ["KeyW"]); // ~40 km/h
+  run(0.35, ["KeyA", "Space"]);
+  const angles = [];
+  run(4, ["KeyW", "KeyA"], () => angles.push(Math.abs(car.slipAngle)));
+  const held = angles.slice(-120);
+  assert.ok(Math.min(...held) > 0.3, `drift angle drops to ${Math.min(...held).toFixed(2)} rad while held`);
+  assert.ok(Math.max(...angles) < 1.1, `spins out (${Math.max(...angles).toFixed(2)} rad)`);
+  assert.ok(car.getTelemetry().drifting);
+  let recovered = null;
+  run(3, [], (time) => {
+    if (recovered === null && Math.abs(car.slipAngle) < 0.05 && Math.abs(car.body.angvel().y) < 0.1) recovered = time;
+  });
+  assert.ok(recovered !== null && recovered < 1.5, `straightens out after ${recovered?.toFixed(2)} s`);
+});
+
+test("full throttle in a tight turn breaks the rear loose; the stability assist keeps it small", () => {
+  const peakSlip = (stability) => {
+    const { car, run } = createCar();
+    car.assists.stability = stability;
+    run(1.7, ["KeyW"]); // ~30 km/h
+    run(0.3, ["KeyA"]);
+    let peak = 0;
+    run(3, ["KeyW", "KeyA"], () => { peak = Math.max(peak, Math.abs(car.slipAngle)); });
+    run(3, ["KeyW"]);
+    assert.ok(Math.abs(car.slipAngle) < 0.05, "does not straighten out on the throttle");
+    return peak;
+  };
+  const free = peakSlip(false);
+  const assisted = peakSlip(true);
+  assert.ok(free > 0.4, `power oversteer only ${free.toFixed(2)} rad`);
+  assert.ok(assisted < free * 0.6, `with ESP ${assisted.toFixed(2)} vs ${free.toFixed(2)} rad`);
+});
+
 test("reverse is slow and steering in reverse turns the expected way", () => {
   const { car, run, speed } = createCar();
   run(4, ["KeyS"]);

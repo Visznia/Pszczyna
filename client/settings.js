@@ -51,6 +51,7 @@ const clock = (value) => {
 export function createSettingsSchema(gameConfig = {}) {
   const graphics = gameConfig.graphics ?? {};
   const camera = gameConfig.camera ?? {};
+  const carConfig = gameConfig.car ?? {};
   const presets = graphics.qualityPresets ?? {};
   const defaultQuality = presets[graphics.defaultQuality] ? graphics.defaultQuality : Object.keys(presets)[0] ?? "custom";
   const preset = presetValues(presets[defaultQuality]);
@@ -182,7 +183,9 @@ export function createSettingsSchema(gameConfig = {}) {
         { key: "steeringSpeed", label: "Szybkość skrętu kierownicy", type: "range", min: 0.5, max: 2, step: 0.05, default: 1, format: times },
         { key: "steeringReturn", label: "Samocentrowanie kierownicy", type: "range", min: 0.5, max: 2, step: 0.05, default: 1, format: times },
         { key: "handbrakeSlide", label: "Poślizg na ręcznym", type: "range", min: 0, max: 1, step: 0.05, default: 0.7, format: percent, hint: "0% — ręczny tylko hamuje, 100% — tył traci prawie całą przyczepność." },
-        { key: "stabilityAssist", label: "Asystent stabilności (ESP)", type: "checkbox", default: false, hint: "Hamuje obracanie się auta w poślizgu i odcina część mocy; ręczny nadal pozwala na poślizg." },
+        { key: "countersteerAssist", label: "Asysta kontry", type: "range", min: 0, max: 1, step: 0.05, default: carConfig.countersteerAssist ?? 1, format: percent, hint: "W poślizgu przednie koła same ustawiają się w kierunku jazdy, a strzałki skręcają względem tego; chroni też przed obrotem. 0% — kontra tylko ręcznie." },
+        { key: "driveBias", label: "Napęd na tył", type: "range", min: 0, max: 1, step: 0.05, default: carConfig.rearDriveShare ?? 0.85, format: percent, hint: "Udział tylnej osi w napędzie. Więcej — łatwiej o poślizg na gazie w zakręcie; 0% — napęd na przód." },
+        { key: "stabilityAssist", label: "Asystent stabilności (ESP)", type: "checkbox", default: false, hint: "Pozwala na niewielki poślizg, większy hamuje i odcina część mocy; ręczny nadal pozwala na poślizg." },
         {
           key: "speedLimiter",
           label: "Ogranicznik prędkości",

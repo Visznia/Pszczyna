@@ -374,3 +374,167 @@ export function gateInterval(fence, housePoints, width = 3.2) {
   else if (after + width / 2 + 0.8 <= length) centre = after;
   return [centre - width / 2, centre + width / 2];
 }
+
+// ---------------------------------------------------------------------------------------------
+// Plot layout: front door, garden path and the zones that decide where grass grows
+
+function distanceToRing(x, z, points) {
+  let best = Infinity;
+  for (let index = 0; index < points.length; index++) {
+    const point = closestOnSegment({ x, z }, points[index], points[(index + 1) % points.length]);
+    best = Math.min(best, Math.hypot(point.x - x, point.z - z));
+  }
+  return best;
+}
+
+/**
+ * Front door of a house as the building code places it: in the middle of the longest wall.
+ * Returns { x, z, out: outward unit normal, along: unit wall direction, length } or null.
+ */
+export function houseDoor(points) {
+  let best = null;
+  for (let index = 0; index < points.length; index++) {
+    const a = points[index];
+    const b = points[(index + 1) % points.length];
+    const length = Math.hypot(b.x - a.x, b.z - a.z);
+    if (!best || length > best.length) best = { a, b, length };
+  }
+  if (!best || best.length < 1e-6) return null;
+  const winding = Math.sign(polygonArea(points)) || 1;
+  const along = { x: (best.b.x - best.a.x) / best.length, z: (best.b.z - best.a.z) / best.length };
+  return {
+    x: (best.a.x + best.b.x) / 2,
+    z: (best.a.z + best.b.z) / 2,
+    out: { x: winding * along.z, z: winding * -along.x },
+    along,
+    length: best.length,
+  };
+}
+
+/**
+ * Garden path from the front door to the driveway: a polyline of one or two legs, kept clear
+ * of the house, or null when the door opens straight onto the driveway or faces away from it.
+ *
+ * @param door houseDoor(…) result
+ * @param driveway { start, end } centreline of the driveway (gate → beside the house), halfWidth
+ * @param housePoints footprint of the house
+ * @param landing how far in front of the door the path starts (the landing covers the rest)
+ */
+export function gardenPath(door, driveway, housePoints, { landing = 1.2, clearance = 0.45 } = {}) {
+  const start = { x: door.x + door.out.x * landing, z: door.z + door.out.z * landing };
+  const foot = closestOnSegment(start, driveway.start, driveway.end);
+  const toFoot = { x: foot.x - start.x, z: foot.z - start.z };
+  const gap = Math.hypot(toFoot.x, toFoot.z);
+  if (gap < driveway.halfWidth + 0.4) return null;
+  // The driveway lies behind the door's wall: no path round the house.
+  if (toFoot.x * door.out.x + toFoot.z * door.out.z < -1) return null;
+  // Ends on the driveway's edge (it is drawn over the path's end).
+  const endAt = (from) => {
+    const dx = foot.x - from.x;
+    const dz = foot.z - from.z;
+    const length = Math.hypot(dx, dz);
+    const keep = Math.max(0, length - driveway.halfWidth + 0.3) / length;
+    return { x: from.x + dx * keep, z: from.z + dz * keep };
+  };
+  const clear = (polyline) => {
+    for (let index = 1; index < polyline.length; index++) {
+      const a = polyline[index - 1];
+      const b = polyline[index];
+      const steps = Math.max(2, Math.ceil(Math.hypot(b.x - a.x, b.z - a.z) / 0.5));
+      for (let step = 0; step <= steps; step++) {
+        const x = a.x + ((b.x - a.x) * step) / steps;
+        const z = a.z + ((b.z - a.z) * step) / steps;
+        if (pointInPolygon(x, z, housePoints) || distanceToRing(x, z, housePoints) < clearance) return false;
+      }
+    }
+    return true;
+  };
+  const straight = [start, endAt(start)];
+  if (clear(straight)) return straight;
+  // Two legs: out from the door until level with the driveway's foot, then across to it.
+  const out = Math.max(0.5, toFoot.x * door.out.x + toFoot.z * door.out.z);
+  const corner = { x: start.x + door.out.x * out, z: start.z + door.out.z * out };
+  const bent = [start, corner, endAt(corner)];
+  return clear(bent) ? bent : null;
+}
+
+/**
+ * Lookup of garden plots for grass growth (main thread). Each zone:
+ * { plot: [{x, z}], house: [{x, z}], apron: m of bare strip round the house, bare: [[{x, z}…]] }
+ * where `bare` are paved or planted polygons (driveway, path, landing, beds).
+ */
+export function createPlotZoneIndex(cellSize = 32) {
+  const byKey = new Map();
+  const grid = new Map();
+  const cellsOf = (box) => {
+    const keys = [];
+    for (let x = Math.floor(box.minX / cellSize); x <= Math.floor(box.maxX / cellSize); x++) {
+      for (let z = Math.floor(box.minZ / cellSize); z <= Math.floor(box.maxZ / cellSize); z++) keys.push(`${x}:${z}`);
+    }
+    return keys;
+  };
+  const boxOf = (points) => {
+    const box = { minX: Infinity, maxX: -Infinity, minZ: Infinity, maxZ: -Infinity };
+    for (const p of points) {
+      box.minX = Math.min(box.minX, p.x);
+      box.maxX = Math.max(box.maxX, p.x);
+      box.minZ = Math.min(box.minZ, p.z);
+      box.maxZ = Math.max(box.maxZ, p.z);
+    }
+    return box;
+  };
+  return {
+    /** Replaces the zones registered under `key` (null removes them). Returns the changed box. */
+    set(key, zones) {
+      let changed = null;
+      const grow = (box) => {
+        changed = changed
+          ? { minX: Math.min(changed.minX, box.minX), maxX: Math.max(changed.maxX, box.maxX), minZ: Math.min(changed.minZ, box.minZ), maxZ: Math.max(changed.maxZ, box.maxZ) }
+          : { ...box };
+      };
+      for (const entry of byKey.get(key) ?? []) {
+        grow(entry.box);
+        for (const cell of entry.cells) {
+          const list = grid.get(cell);
+          const at = list?.indexOf(entry) ?? -1;
+          if (at >= 0) list.splice(at, 1);
+          if (list && !list.length) grid.delete(cell);
+        }
+      }
+      byKey.delete(key);
+      if (zones?.length) {
+        const entries = zones.map((zone) => {
+          const entry = { ...zone, box: boxOf(zone.plot), bareBoxes: (zone.bare ?? []).map(boxOf) };
+          entry.cells = cellsOf(entry.box);
+          for (const cell of entry.cells) {
+            if (!grid.has(cell)) grid.set(cell, []);
+            grid.get(cell).push(entry);
+          }
+          grow(entry.box);
+          return entry;
+        });
+        byKey.set(key, entries);
+      }
+      return changed;
+    },
+    /**
+     * What grows at (x, z) in a garden: null outside every plot, "bare" (house, apron round
+     * it, paving, beds), "edge" (an unmown strip along the plot border) or "lawn" (mown).
+     */
+    at(x, z, edgeWidth = 0.7) {
+      for (const entry of grid.get(`${Math.floor(x / cellSize)}:${Math.floor(z / cellSize)}`) ?? []) {
+        const { box } = entry;
+        if (x < box.minX || x > box.maxX || z < box.minZ || z > box.maxZ) continue;
+        if (!pointInPolygon(x, z, entry.plot)) continue;
+        if (pointInPolygon(x, z, entry.house) || distanceToRing(x, z, entry.house) < entry.apron + 0.1) return "bare";
+        for (let index = 0; index < entry.bare.length; index++) {
+          const b = entry.bareBoxes[index];
+          if (x < b.minX - 0.2 || x > b.maxX + 0.2 || z < b.minZ - 0.2 || z > b.maxZ + 0.2) continue;
+          if (pointInPolygon(x, z, entry.bare[index]) || distanceToRing(x, z, entry.bare[index]) < 0.15) return "bare";
+        }
+        return distanceToRing(x, z, entry.plot) < edgeWidth ? "edge" : "lawn";
+      }
+      return null;
+    },
+  };
+}

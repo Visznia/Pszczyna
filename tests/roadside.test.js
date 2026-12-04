@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { buildRoadNetwork } from "../client/roadNetwork.js";
-import { buildPlots, findMedianRails, gateInterval } from "../client/roadsideDetails.js";
+import { buildPlots, createPlotZoneIndex, findMedianRails, gardenPath, gateInterval, houseDoor } from "../client/roadsideDetails.js";
 
 // 1 unit of lon/lat = 1 m; z grows southwards like the game's local frame.
 const toLocal = (lon, lat) => ({ x: lon, z: lat });
@@ -73,4 +73,50 @@ test("the driveway gate opens beside the house", () => {
   assert.ok(Math.abs(to - from - 3.2) < 1e-9);
   // The house spans 7–17 m along the fence; the gate goes into the longer free end (0–7 m).
   assert.ok(to <= 7 - 0.9 && from >= 0.8, `gate at ${from}–${to}`);
+});
+
+test("the front door sits in the middle of the longest wall and opens outwards", () => {
+  const door = houseDoor(box(0, 8, 12, 8).points);
+  assert.ok(Math.abs(door.length - 12) < 1e-9);
+  assert.ok(Math.abs(door.x - 6) < 1e-9 && Math.abs(door.z - 8) < 1e-9, `door at ${door.x}, ${door.z}`);
+  assert.deepEqual([Math.round(door.out.x), Math.round(door.out.z)], [0, -1], "the street side wall faces z < 8");
+  // Outwards whichever way the footprint winds (a trapezoid: one longest wall).
+  const trapezoid = [{ x: 0, z: 8 }, { x: 12, z: 8 }, { x: 10, z: 16 }, { x: 2, z: 16 }];
+  for (const points of [trapezoid, [...trapezoid].reverse()]) {
+    const { out } = houseDoor(points);
+    assert.deepEqual([Math.round(out.x) + 0, Math.round(out.z) + 0], [0, -1]);
+  }
+});
+
+test("the garden path runs from the landing to the driveway edge, never through the house", () => {
+  const house = box(0, 8, 10, 10).points;
+  const door = houseDoor(house);
+  const driveway = { start: { x: -2.6, z: 5 }, end: { x: -2.6, z: 13 }, halfWidth: 1.4 };
+  const path = gardenPath(door, driveway, house);
+  assert.equal(path.length, 2, "a straight path");
+  assert.ok(path.every((point) => Math.abs(point.z - 6.8) < 1e-9), "1.2 m in front of the door");
+  assert.ok(Math.abs(path[1].x - (-2.6 + 1.4 - 0.3)) < 1e-9, "ends under the driveway's edge");
+
+  // A door at the back: no path round the house.
+  const back = { x: 5, z: 18, out: { x: 0, z: 1 }, along: { x: 1, z: 0 }, length: 10 };
+  assert.equal(gardenPath(back, driveway, house), null);
+  // A door right beside the driveway needs no path.
+  const side = { x: -0.5, z: 9, out: { x: -1, z: 0 }, along: { x: 0, z: 1 }, length: 10 };
+  assert.equal(gardenPath(side, driveway, house), null);
+});
+
+test("garden zones keep grass off the house, apron and paving and mow the lawn", () => {
+  const index = createPlotZoneIndex();
+  const plot = [{ x: -7, z: 5 }, { x: 17, z: 5 }, { x: 17, z: 25 }, { x: -7, z: 25 }];
+  const driveway = [{ x: -4, z: 5 }, { x: -1.2, z: 5 }, { x: -1.2, z: 13 }, { x: -4, z: 13 }];
+  const changed = index.set("0_0", [{ plot, house: box(0, 8, 10, 10).points, apron: 0.6, bare: [driveway] }]);
+  assert.deepEqual(changed, { minX: -7, maxX: 17, minZ: 5, maxZ: 25 });
+  assert.equal(index.at(5, 12), "bare", "inside the house");
+  assert.equal(index.at(5, 7.6), "bare", "on the apron");
+  assert.equal(index.at(-2.6, 9), "bare", "on the driveway");
+  assert.equal(index.at(5, 22), "lawn");
+  assert.equal(index.at(16.6, 22), "edge", "along the fence");
+  assert.equal(index.at(30, 22), null, "outside the plot");
+  index.set("0_0", null);
+  assert.equal(index.at(5, 22), null, "gone with its tile");
 });
