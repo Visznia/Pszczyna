@@ -6,6 +6,12 @@
       "runtimeExecutable": "node",
       "runtimeArgs": ["server/server.js"],
       "port": 4173
+    },
+    {
+      "name": "pszczyna-dev",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": ["vite", "--host", "127.0.0.1", "--port", "5173", "--strictPort"],
+      "port": 5173
     }
   ]
 }
