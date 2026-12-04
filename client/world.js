@@ -154,6 +154,21 @@ export const GROUND_ORDER = {
   marking: -200,
 };
 
+/** Stencil value written by the tiles' ground; the coarse base ground draws only elsewhere. */
+export const TILE_GROUND_STENCIL = 1;
+
+/** Makes a tile's ground (mesh named "tileGround") mark the stencil buffer where it is drawn. */
+export function markTileGround(material) {
+  Object.assign(material, {
+    stencilWrite: true,
+    stencilRef: TILE_GROUND_STENCIL,
+    stencilFunc: THREE.AlwaysStencilFunc,
+    stencilFail: THREE.KeepStencilOp,
+    stencilZFail: THREE.KeepStencilOp,
+    stencilZPass: THREE.ReplaceStencilOp,
+  });
+}
+
 export function makeGroundLayer(mesh, order) {
   mesh.userData.groundLayer = true;
   for (const material of Array.isArray(mesh.material) ? mesh.material : [mesh.material]) {
@@ -1711,7 +1726,18 @@ export class GameWorld {
     applyMaterialShader(groundMaterial);
     const ground = new THREE.Mesh(groundGeometry, groundMaterial);
     ground.receiveShadow = true;
-    ground.renderOrder = GROUND_ORDER.ground - 1;
+    // Drawn after the tiles' own ground and only where none of it was drawn (stencil, see
+    // TILE_GROUND_STENCIL): under loaded tiles it would be a hidden full-screen layer.
+    ground.renderOrder = GROUND_ORDER.ground + 0.5;
+    ground.name = "baseGround";
+    Object.assign(groundMaterial, {
+      stencilWrite: true,
+      stencilRef: TILE_GROUND_STENCIL,
+      stencilFunc: THREE.NotEqualStencilFunc,
+      stencilFail: THREE.KeepStencilOp,
+      stencilZFail: THREE.KeepStencilOp,
+      stencilZPass: THREE.KeepStencilOp,
+    });
     // Tested against the depth of the terrain like the tiles' ground layers; writes none.
     groundMaterial.depthWrite = false;
     this.scene.add(ground);
@@ -1794,6 +1820,8 @@ export class GameWorld {
     mesh.receiveShadow = true;
     makeGroundLayer(mesh, GROUND_ORDER.ground);
     mesh.userData.drape = "none";
+    // markTileGround (main thread) makes it write the stencil the base ground tests.
+    mesh.name = "tileGround";
     this.scene.add(mesh, this.terrainDepthMesh(geometry, TERRAIN_DEPTH_DROP, GROUND_ORDER.ground - 3));
     // Rapier heightfield: (nrows + 1) × (ncols + 1) heights, column-major, rows along z,
     // centred on the collider; the same grid as the mesh above.
@@ -2289,6 +2317,11 @@ export class GameWorld {
     return false;
   }
 
+  /** Tint of the lawn texture on land use `kind` (null: the bare terrain), as a hex colour. */
+  lawnTint(kind) {
+    return kind ? LAWN_TINTS[kind] ?? 0xffffff : LAWN_TINTS.ground;
+  }
+
   /** Whether dense grass may grow at (x, z); see `grassAt`. */
   isGrassAt(x, z, candidateAreas = null) {
     return this.grassAt(x, z, candidateAreas) >= 0;
@@ -2299,7 +2332,7 @@ export class GameWorld {
    * it is, 0 (mown lawn) to 1 (tall meadow with flowers). Wild grass grows in large meadows,
    * on field margins, on open ground outside towns and on rural verges up to the road edge.
    */
-  grassAt(x, z, candidateAreas = null) {
+  grassAt(x, z, candidateAreas = null, out = null) {
     const cell = `${Math.floor(x / this.driveableRoadGridSize)}:${Math.floor(z / this.driveableRoadGridSize)}`;
     for (const segment of this.walkableWayGrid?.get(cell) ?? []) {
       const limit = segment.width / 2 + 0.5;
@@ -2317,6 +2350,7 @@ export class GameWorld {
       if (!pointInPolygon(x, z, feature.points)) continue;
       top = { kind: area.kind, rank, feature };
     }
+    if (out) out.kind = top?.kind ?? null;
     const rural = !top || RURAL_AREA_KINDS.has(top.kind);
     const road = this.roadDistance(x, z);
     // Kerbed town streets keep a mown strip; country roads have grass up to the asphalt.
@@ -4314,26 +4348,12 @@ export class GameWorld {
       });
     }
 
+    // One instance batch per species and chunk: the tree system (foliage.js) on the main
+    // thread draws near trees from the GLB parts and far ones as impostor cards from it.
     for (const speciesTrees of detailedTrees.values()) {
       for (const species of ["oak", "pine"]) {
         const placements = speciesTrees[species].sort((a, b) => a.priority - b.priority);
-        for (const part of modelParts[species]) {
-          if (placements.length === 0) continue;
-          const mesh = new THREE.InstancedMesh(part.geometry, part.material, placements.length);
-          placements.forEach((placement, index) => {
-            mesh.setMatrixAt(index, placement.matrix);
-            mesh.setColorAt(index, placement.tint);
-          });
-          mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
-          mesh.instanceMatrix.needsUpdate = true;
-          if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
-          mesh.castShadow = true;
-          mesh.receiveShadow = false;
-          this.scene.add(mesh);
-          this.registerTreeBatch(mesh, { capacity: placements.length, castsShadows: true });
-        }
         if (placements.length === 0) continue;
-        // Far away the GLB tree dithers out and this card (same instances) dithers in.
         const card = new THREE.InstancedMesh(impostors[species].geometry, impostors[species].material, placements.length);
         placements.forEach((placement, index) => {
           card.setMatrixAt(index, placement.matrix);
@@ -4344,7 +4364,7 @@ export class GameWorld {
         card.receiveShadow = false;
         card.computeBoundingSphere();
         this.scene.add(card);
-        this.registerTreeBatch(card, { capacity: placements.length, castsShadows: false });
+        this.registerTreeBatch(card, { capacity: placements.length, castsShadows: false, species });
       }
     }
   }
@@ -4355,12 +4375,17 @@ export class GameWorld {
    */
   registerTreeBatch(mesh, batch = mesh.userData.treeBatch) {
     mesh.userData.treeBatch = batch;
+    if (this.treeSystem && batch.species) {
+      this.treeSystem.register(mesh);
+      return;
+    }
     this.treeBatches ??= new Set();
     this.treeBatches.add(mesh);
     this.applyTreeQuality(mesh);
   }
 
   unregisterTreeBatch(mesh) {
+    this.treeSystem?.unregister(mesh);
     this.treeBatches?.delete(mesh);
   }
 
@@ -4374,6 +4399,7 @@ export class GameWorld {
 
   setTreeQuality(density, castShadows) {
     this.treeQuality = { density, castShadows };
+    this.treeSystem?.setQuality(density, castShadows);
     for (const mesh of this.treeBatches ?? []) this.applyTreeQuality(mesh);
   }
 

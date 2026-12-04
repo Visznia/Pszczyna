@@ -1,8 +1,12 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
-import { sharedUniforms } from "./materialShaders.js";
+import { applyMaterialShader, sharedUniforms } from "./materialShaders.js";
 
 const CELL = 8;
+// Main-thread time (ms) per frame for generating new cells; the rest waits for later frames.
+const BUILD_BUDGET_MS = 1.5;
+// Cells are generated this far beyond the radius, so they are ready before they show.
+const PREFETCH = CELL * 1.5;
 
 function hash(x, z, salt) {
   let h = Math.imul(x | 0, 374761393) ^ Math.imul(z | 0, 668265263) ^ Math.imul(salt, 1442695041);
@@ -10,36 +14,50 @@ function hash(x, z, salt) {
   return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
 }
 
-/** One tuft: five bent blades, dark at the root and lighter at the tips (vertex colours). */
+/**
+ * One tuft: six curved, tapering blades (two segments and a tip each). Vertex colours are
+ * brightness multipliers (dark root, light tip, a little hue per blade); the green itself is
+ * the instance colour, taken from the lawn texture under the tuft.
+ */
 function createTuftGeometry() {
   const blades = [];
-  for (let blade = 0; blade < 5; blade++) {
-    const angle = (blade / 5) * Math.PI + hash(blade, 1, 3) * 0.4;
-    const height = 0.18 + hash(blade, 2, 3) * 0.14;
-    const lean = 0.05 + hash(blade, 3, 3) * 0.08;
-    const geometry = new THREE.BufferGeometry();
-    const width = 0.035;
-    const positions = new Float32Array([
-      -width, 0, 0, width, 0, 0, -width * 0.6, height * 0.55, lean * 0.4,
-      width, 0, 0, width * 0.6, height * 0.55, lean * 0.4, -width * 0.6, height * 0.55, lean * 0.4,
-      -width * 0.6, height * 0.55, lean * 0.4, width * 0.6, height * 0.55, lean * 0.4, 0, height, lean,
-    ]);
+  const BLADES = 6;
+  for (let blade = 0; blade < BLADES; blade++) {
+    const angle = (blade / BLADES) * Math.PI + hash(blade, 1, 3) * 0.5;
+    const height = 0.17 + hash(blade, 2, 3) * 0.16;
+    const lean = 0.05 + hash(blade, 3, 3) * 0.1;
+    const width = 0.026 + hash(blade, 6, 3) * 0.014;
+    // Rows: (height fraction, half width fraction); the blade bends out quadratically.
+    const rows = [[0, 1], [0.45, 0.82], [0.8, 0.5]];
+    const positions = [];
     const colors = [];
-    for (let index = 0; index < positions.length; index += 3) {
-      const t = positions[index + 1] / height;
-      colors.push(0.1 + t * 0.12, 0.16 + t * 0.16, 0.05 + t * 0.06);
+    const hue = hash(blade, 7, 3);
+    const tint = [0.95 + hue * 0.12, 1, 0.9 + (1 - hue) * 0.14];
+    const shade = (t) => 0.5 + t * 0.78;
+    for (const [t, w] of rows) {
+      const y = height * t;
+      const z = lean * t * t;
+      for (const side of [-1, 1]) {
+        positions.push(side * width * w, y, z);
+        colors.push(tint[0] * shade(t), tint[1] * shade(t), tint[2] * shade(t));
+      }
     }
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    positions.push(0, height, lean);
+    colors.push(tint[0] * shade(1), tint[1] * shade(1), tint[2] * shade(1));
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
     geometry.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+    // Quads between the rows, then the tip.
+    geometry.setIndex([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6]);
     geometry.rotateY(angle);
-    geometry.translate((hash(blade, 4, 3) - 0.5) * 0.12, 0, (hash(blade, 5, 3) - 0.5) * 0.12);
+    geometry.translate((hash(blade, 4, 3) - 0.5) * 0.14, 0, (hash(blade, 5, 3) - 0.5) * 0.14);
     blades.push(geometry);
   }
   const merged = mergeGeometries(blades, false);
-  merged.computeVertexNormals();
   // Blades lit as if facing up, so both sides shade like the lawn underneath.
-  const normals = merged.attributes.normal;
-  for (let index = 0; index < normals.count; index++) normals.setXYZ(index, 0, 1, 0);
+  const normals = new Float32Array(merged.attributes.position.count * 3);
+  for (let index = 0; index < normals.length; index += 3) normals[index + 1] = 1;
+  merged.setAttribute("normal", new THREE.BufferAttribute(normals, 3));
   return merged;
 }
 
@@ -73,23 +91,48 @@ function createFlowerGeometry() {
 
 // Poppy, chamomile, cornflower, buttercup, clover.
 const FLOWER_COLORS = [0xc8231a, 0xf2f0e6, 0x3d5cd6, 0xf0cc2a, 0xb06ab0].map((hex) => new THREE.Color(hex));
-// Mown lawn keeps the vertex colours; wild grass is paler and yellower, more so when taller.
-const MOWN_TINT = new THREE.Color(1, 1, 1);
-const WILD_TINT = new THREE.Color(1.25, 1.18, 0.82);
+// Wild grass is paler and yellower than the mown lawn, more so when taller.
+const WILD_TINT = new THREE.Color(1.22, 1.12, 0.8);
+
+/**
+ * Average linear colour of the lawn albedo texture, so tufts have the colour of the ground they
+ * grow from. Falls back to a mid green when the texture cannot be read.
+ */
+function lawnAverage(texture) {
+  const fallback = new THREE.Color(0.11, 0.2, 0.05);
+  const image = texture?.image;
+  if (!image?.getContext) return fallback;
+  const { data } = image.getContext("2d").getImageData(0, 0, image.width, image.height);
+  const sum = [0, 0, 0];
+  let count = 0;
+  const color = new THREE.Color();
+  for (let index = 0; index < data.length; index += 4 * 7) {
+    color.setRGB(data[index] / 255, data[index + 1] / 255, data[index + 2] / 255, THREE.SRGBColorSpace);
+    sum[0] += color.r;
+    sum[1] += color.g;
+    sum[2] += color.b;
+    count++;
+  }
+  return count ? new THREE.Color(sum[0] / count, sum[1] / count, sum[2] / count) : fallback;
+}
 
 /**
  * Dense, GPU-instanced grass in a disc around the car. Tufts are generated per 8 m cell
- * (deterministically, so cells look the same when revisited) where `world.isGrassAt` allows,
- * and the instance buffer is rebuilt only when the car enters another cell.
+ * (deterministically, so cells look the same when revisited) where `world.grassAt` allows,
+ * nearest cells first and within a small time budget per frame, so driving never stalls on
+ * new cells. Each tuft takes the colour of the lawn under it (texture × land-use tint); the
+ * shader adds the ground's dry/lush patches, thins the tufts out towards the edge of the disc
+ * and sways them in rolling gusts.
  */
-export function createGrassField(scene, world, { radius = 44, density = 70 } = {}) {
-  const cellRadius = Math.ceil(radius / CELL);
+export function createGrassField(scene, world, { radius = 50, density = 70 } = {}) {
+  const cellRadius = Math.ceil((radius + PREFETCH) / CELL);
   const maxCells = (cellRadius * 2 + 1) ** 2;
   let tuftsPerCell = density;
   // Wild grass grows up to 1.8× denser than the lawn.
-  const capacity = maxCells * 200;
-  const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, side: THREE.DoubleSide });
+  const capacity = Math.ceil(Math.PI * ((radius + CELL) / CELL) ** 2 * 200);
+  const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.92, side: THREE.DoubleSide });
   material.userData.shader = "grassBlades";
+  applyMaterialShader(material);
   const mesh = new THREE.InstancedMesh(createTuftGeometry(), material, capacity);
   mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3).fill(1), 3);
   mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
@@ -98,10 +141,13 @@ export function createGrassField(scene, world, { radius = 44, density = 70 } = {
   mesh.receiveShadow = true;
   mesh.castShadow = false;
   mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  mesh.name = "grassTufts";
+  mesh.userData.noAO = true;
   scene.add(mesh);
-  const flowerCapacity = maxCells * 40;
+  const flowerCapacity = Math.ceil(capacity / 5);
   const flowerMaterial = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.8, side: THREE.DoubleSide });
   flowerMaterial.userData.shader = "flowers";
+  applyMaterialShader(flowerMaterial);
   const flowers = new THREE.InstancedMesh(createFlowerGeometry(), flowerMaterial, flowerCapacity);
   flowers.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(flowerCapacity * 3).fill(1), 3);
   flowers.count = 0;
@@ -110,12 +156,23 @@ export function createGrassField(scene, world, { radius = 44, density = 70 } = {
   flowers.receiveShadow = true;
   flowers.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
   flowers.instanceColor.setUsage(THREE.DynamicDrawUsage);
+  flowers.name = "grassFlowers";
+  flowers.userData.noAO = true;
   scene.add(flowers);
   sharedUniforms.uGrassRadius.value = radius;
 
+  const lawn = lawnAverage(world.textures?.lawn);
+  const tintCache = new Map();
+  const lawnColor = (kind) => {
+    if (!tintCache.has(kind)) tintCache.set(kind, new THREE.Color(world.lawnTint?.(kind) ?? 0xf0f0e2).multiply(lawn));
+    return tintCache.get(kind);
+  };
+
   const cells = new Map();
   const dummy = new THREE.Object3D();
-  let centerKey = null;
+  let centerX = null;
+  let centerZ = null;
+  let dirty = false;
 
   function buildCell(cellX, cellZ) {
     const minX = cellX * CELL;
@@ -126,11 +183,12 @@ export function createGrassField(scene, world, { radius = 44, density = 70 } = {
     const flowerMatrices = [];
     const flowerColors = [];
     const tint = new THREE.Color();
+    const info = { kind: null };
     const attempts = Math.round(tuftsPerCell * 1.8);
     for (let index = 0; index < attempts; index++) {
       const x = minX + hash(cellX * 131 + index, cellZ, 11) * CELL;
       const z = minZ + hash(cellX, cellZ * 137 + index, 13) * CELL;
-      const wild = world.grassAt(x, z, areas);
+      const wild = world.grassAt(x, z, areas, info);
       if (wild < 0 || (index >= tuftsPerCell && hash(index, cellX ^ cellZ, 53) > wild)) continue;
       const scale = 0.7 + hash(index, cellX + cellZ, 17) * 0.8;
       const tall = 1 + wild * (1.2 + hash(index, cellX, 29) * 1.2);
@@ -140,7 +198,9 @@ export function createGrassField(scene, world, { radius = 44, density = 70 } = {
       dummy.scale.set(scale * (1 + wild * 0.4), scale * (0.8 + hash(index, cellZ, 23) * 0.5) * tall, scale * (1 + wild * 0.4));
       dummy.updateMatrix();
       matrices.push(...dummy.matrix.elements);
-      tint.copy(MOWN_TINT).lerp(WILD_TINT, wild * (0.4 + hash(index, cellZ, 31) * 0.6));
+      tint.copy(lawnColor(info.kind))
+        .multiply(_white.copy(_one).lerp(WILD_TINT, wild * (0.4 + hash(index, cellZ, 31) * 0.6)))
+        .multiplyScalar(0.88 + hash(index, cellX * 3 + cellZ, 59) * 0.24);
       colors.push(tint.r, tint.g, tint.b);
       // Flowers in wild grass, in drifts of one kind (picked by a coarse cell noise).
       if (wild > 0.5 && hash(index, cellX * 7 + cellZ, 37) < (wild - 0.5) * 0.55) {
@@ -163,46 +223,66 @@ export function createGrassField(scene, world, { radius = 44, density = 70 } = {
     };
   }
 
-  function rebuild(centerX, centerZ) {
-    const keep = new Set();
+  /** Cells around the centre within `reach` metres, nearest first. */
+  function cellsAround(reach) {
+    const list = [];
+    for (let dz = -cellRadius; dz <= cellRadius; dz++) {
+      for (let dx = -cellRadius; dx <= cellRadius; dx++) {
+        const distance = Math.max(0, Math.hypot(dx, dz) - 0.71) * CELL;
+        if (distance > reach) continue;
+        list.push({ x: centerX + dx, z: centerZ + dz, distance });
+      }
+    }
+    return list.sort((a, b) => a.distance - b.distance);
+  }
+
+  /** Generates missing cells, nearest first, until the time budget is used up. */
+  function generate(budget) {
+    const started = performance.now();
+    for (const cell of cellsAround(radius + PREFETCH)) {
+      const key = `${cell.x}:${cell.z}`;
+      if (cells.has(key)) continue;
+      if (performance.now() - started > budget) return false;
+      cells.set(key, buildCell(cell.x, cell.z));
+      if (cell.distance < radius) dirty = true;
+    }
+    return true;
+  }
+
+  function rebuild() {
+    dirty = false;
     let offset = 0;
     let flowerOffset = 0;
     const array = mesh.instanceMatrix.array;
     const colorArray = mesh.instanceColor.array;
     const flowerArray = flowers.instanceMatrix.array;
     const flowerColorArray = flowers.instanceColor.array;
-    for (let dz = -cellRadius; dz <= cellRadius; dz++) {
-      for (let dx = -cellRadius; dx <= cellRadius; dx++) {
-        if ((dx * dx + dz * dz) * CELL * CELL > (radius + CELL) ** 2) continue;
-        const key = `${centerX + dx}:${centerZ + dz}`;
-        keep.add(key);
-        if (!cells.has(key)) cells.set(key, buildCell(centerX + dx, centerZ + dz));
-        const cell = cells.get(key);
-        if (offset + cell.matrices.length <= array.length) {
-          array.set(cell.matrices, offset);
-          colorArray.set(cell.colors, (offset / 16) * 3);
-          offset += cell.matrices.length;
-        }
-        if (flowerOffset + cell.flowerMatrices.length <= flowerArray.length) {
-          flowerArray.set(cell.flowerMatrices, flowerOffset);
-          flowerColorArray.set(cell.flowerColors, (flowerOffset / 16) * 3);
-          flowerOffset += cell.flowerMatrices.length;
-        }
+    const keep = new Set();
+    for (const cell of cellsAround(radius + PREFETCH * 2)) keep.add(`${cell.x}:${cell.z}`);
+    for (const key of cells.keys()) if (!keep.has(key)) cells.delete(key);
+    for (const { x, z } of cellsAround(radius)) {
+      const entry = cells.get(`${x}:${z}`);
+      if (!entry) continue;
+      if (offset + entry.matrices.length <= array.length) {
+        array.set(entry.matrices, offset);
+        colorArray.set(entry.colors, (offset / 16) * 3);
+        offset += entry.matrices.length;
+      }
+      if (flowerOffset + entry.flowerMatrices.length <= flowerArray.length) {
+        flowerArray.set(entry.flowerMatrices, flowerOffset);
+        flowerColorArray.set(entry.flowerColors, (flowerOffset / 16) * 3);
+        flowerOffset += entry.flowerMatrices.length;
       }
     }
-    for (const key of cells.keys()) if (!keep.has(key)) cells.delete(key);
     mesh.count = offset / 16;
-    mesh.instanceMatrix.clearUpdateRanges();
-    mesh.instanceMatrix.addUpdateRange(0, offset);
-    mesh.instanceMatrix.needsUpdate = true;
-    mesh.instanceColor.clearUpdateRanges();
-    mesh.instanceColor.addUpdateRange(0, (offset / 16) * 3);
-    mesh.instanceColor.needsUpdate = true;
     flowers.count = flowerOffset / 16;
-    for (const attribute of [flowers.instanceMatrix, flowers.instanceColor]) {
-      attribute.clearUpdateRanges();
-      attribute.addUpdateRange(0, attribute === flowers.instanceMatrix ? flowerOffset : (flowerOffset / 16) * 3);
-      attribute.needsUpdate = true;
+    for (const [target, used] of [[mesh, offset], [flowers, flowerOffset]]) {
+      target.instanceMatrix.clearUpdateRanges();
+      target.instanceMatrix.addUpdateRange(0, used);
+      target.instanceMatrix.needsUpdate = true;
+      target.instanceColor.clearUpdateRanges();
+      target.instanceColor.addUpdateRange(0, (used / 16) * 3);
+      target.instanceColor.needsUpdate = true;
     }
   }
 
@@ -210,10 +290,11 @@ export function createGrassField(scene, world, { radius = 44, density = 70 } = {
     mesh,
     flowers,
     setDensity(value) {
-      if (value === tuftsPerCell) return;
-      tuftsPerCell = Math.min(110, Math.max(0, Math.round(value)));
+      const next = Math.min(110, Math.max(0, Math.round(value)));
+      if (next === tuftsPerCell && cells.size) return;
+      tuftsPerCell = next;
       cells.clear();
-      centerKey = null;
+      centerX = null;
       mesh.visible = tuftsPerCell > 0;
       flowers.visible = mesh.visible;
     },
@@ -222,10 +303,20 @@ export function createGrassField(scene, world, { radius = 44, density = 70 } = {
       if (!mesh.visible) return;
       const cellX = Math.floor(position.x / CELL);
       const cellZ = Math.floor(position.z / CELL);
-      const key = `${cellX}:${cellZ}`;
-      if (key === centerKey) return;
-      centerKey = key;
-      rebuild(cellX, cellZ);
+      const first = centerX === null;
+      if (cellX !== centerX || cellZ !== centerZ) {
+        centerX = cellX;
+        centerZ = cellZ;
+        dirty = true;
+      }
+      // The very first fill is done at once (behind the loading screen); after a jump (spawn
+      // picker, reset) the cells around the car get a larger budget than when driving.
+      const urgent = !cells.has(`${cellX}:${cellZ}`);
+      generate(first ? Infinity : urgent ? BUILD_BUDGET_MS * 8 : BUILD_BUDGET_MS);
+      if (dirty) rebuild();
     },
   };
 }
+
+const _white = new THREE.Color();
+const _one = new THREE.Color(1, 1, 1);

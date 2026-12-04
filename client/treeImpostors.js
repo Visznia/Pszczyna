@@ -1,46 +1,54 @@
 import * as THREE from "three";
 import { impostorBounds, loadModelParts, TREE_SPECIES_URLS } from "./world.js";
 
-const FRAMES = 8;
+export const IMPOSTOR_FRAMES = 12;
+const FRAMES = IMPOSTOR_FRAMES;
 const FRAME_WIDTH = 256;
 
 /**
  * Bakes an 8-view atlas per tree species: frame k shows the GLB tree seen from the angle
- * k·45° in the tree's own frame (the impostor shader picks the frame closest to the camera).
- * The result goes into `world.textures["impostor-<species>"]`, which tile materials reference
- * by name, so this must finish before the first tile is deserialised.
+ * k·30° in the tree's own frame (the impostor shader blends the two frames around the
+ * viewing direction), plus a matching atlas of normals in the bake camera's view space, so
+ * far trees are lit per pixel like the GLB ones.
+ * The results go into `world.textures["impostor-<species>"]` and `["impostor-normal-<species>"]`.
  */
 export async function bakeTreeImpostors(renderer, world) {
   for (const [species, url] of Object.entries(TREE_SPECIES_URLS)) {
-    let texture;
+    let textures;
     try {
-      texture = bakeSpecies(renderer, await loadModelParts(url));
+      textures = bakeSpecies(renderer, await loadModelParts(url));
     } catch (error) {
       console.warn(`Nie udało się wypalić impostora drzewa (${species}):`, error);
       // Fully transparent fallback: distant trees simply vanish instead of showing white cards.
-      texture = new THREE.DataTexture(new Uint8Array(4), 1, 1);
-      texture.needsUpdate = true;
+      const albedo = new THREE.DataTexture(new Uint8Array(4), 1, 1);
+      albedo.needsUpdate = true;
+      const normal = new THREE.DataTexture(new Uint8Array([128, 128, 255, 255]), 1, 1);
+      normal.needsUpdate = true;
+      textures = { albedo, normal };
     }
-    world.textures[`impostor-${species}`] = texture;
+    world.textures[`impostor-${species}`] = textures.albedo;
+    world.textures[`impostor-normal-${species}`] = textures.normal;
   }
 }
 
 function bakeSpecies(renderer, parts) {
   const bounds = impostorBounds(parts);
   const frameHeight = Math.min(512, Math.round((FRAME_WIDTH * bounds.height) / bounds.width / 4) * 4);
-  const target = new THREE.WebGLRenderTarget(FRAME_WIDTH * FRAMES, frameHeight, {
+  const makeTarget = () => new THREE.WebGLRenderTarget(FRAME_WIDTH * FRAMES, frameHeight, {
     generateMipmaps: true,
     minFilter: THREE.LinearMipmapLinearFilter,
     magFilter: THREE.LinearFilter,
   });
+  const target = makeTarget();
+  const normalTarget = makeTarget();
 
   const scene = new THREE.Scene();
   const materials = [];
   for (const part of parts) {
     const source = part.material;
-    // Albedo only: the impostor is lit in the game with its own (camera-facing) normal.
+    // Unlit albedo: the impostor is lit in the game with the baked normals.
     const material = new THREE.MeshBasicMaterial({
-      color: source.color?.clone().multiplyScalar(0.92) ?? new THREE.Color(0xffffff),
+      color: source.color?.clone() ?? new THREE.Color(0xffffff),
       map: source.map ?? null,
       vertexColors: source.vertexColors,
       alphaTest: source.alphaTest || 0,
@@ -48,7 +56,11 @@ function bakeSpecies(renderer, parts) {
       side: THREE.DoubleSide,
     });
     materials.push(material);
-    scene.add(new THREE.Mesh(part.geometry, material));
+    const mesh = new THREE.Mesh(part.geometry, material);
+    // Second pass: view-space normals (MeshNormalMaterial packs them as n * 0.5 + 0.5).
+    mesh.userData.normalMaterial = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide, flatShading: source.flatShading ?? false });
+    materials.push(mesh.userData.normalMaterial);
+    scene.add(mesh);
   }
 
   const halfWidth = bounds.width / 2;
@@ -61,26 +73,35 @@ function bakeSpecies(renderer, parts) {
   const previousClearAlpha = renderer.getClearAlpha();
   const previousShadows = renderer.shadowMap.autoUpdate;
   renderer.shadowMap.autoUpdate = false;
-  renderer.setRenderTarget(target);
-  renderer.setClearColor(0x000000, 0);
-  renderer.clear();
-  target.scissorTest = true;
-  for (let frame = 0; frame < FRAMES; frame++) {
-    const angle = (frame / FRAMES) * Math.PI * 2;
-    camera.position.set(Math.sin(angle) * distance, bounds.centerY, Math.cos(angle) * distance);
-    camera.lookAt(0, bounds.centerY, 0);
-    target.viewport.set(frame * FRAME_WIDTH, 0, FRAME_WIDTH, frameHeight);
-    target.scissor.set(frame * FRAME_WIDTH, 0, FRAME_WIDTH, frameHeight);
-    renderer.setRenderTarget(target);
-    renderer.render(scene, camera);
-  }
-  target.scissorTest = false;
+  const renderFrames = (renderTarget, clearColor) => {
+    renderer.setRenderTarget(renderTarget);
+    renderer.setClearColor(clearColor, 0);
+    renderer.clear();
+    renderTarget.scissorTest = true;
+    for (let frame = 0; frame < FRAMES; frame++) {
+      const angle = (frame / FRAMES) * Math.PI * 2;
+      camera.position.set(Math.sin(angle) * distance, bounds.centerY, Math.cos(angle) * distance);
+      camera.lookAt(0, bounds.centerY, 0);
+      camera.updateMatrixWorld();
+      renderTarget.viewport.set(frame * FRAME_WIDTH, 0, FRAME_WIDTH, frameHeight);
+      renderTarget.scissor.set(frame * FRAME_WIDTH, 0, FRAME_WIDTH, frameHeight);
+      renderer.setRenderTarget(renderTarget);
+      renderer.render(scene, camera);
+    }
+    renderTarget.scissorTest = false;
+  };
+  renderFrames(target, 0x000000);
+  const albedoMaterials = new Map(scene.children.map((mesh) => [mesh, mesh.material]));
+  for (const mesh of scene.children) mesh.material = mesh.userData.normalMaterial;
+  // Background normal faces the camera, so mip levels blur edges towards a neutral normal.
+  renderFrames(normalTarget, new THREE.Color().setRGB(0.5, 0.5, 1, THREE.LinearSRGBColorSpace));
+  for (const [mesh, material] of albedoMaterials) mesh.material = material;
   renderer.setRenderTarget(previousTarget);
   renderer.setClearColor(previousClearColor, previousClearAlpha);
   renderer.shadowMap.autoUpdate = previousShadows;
   for (const material of materials) material.dispose();
 
-  const texture = target.texture;
-  texture.anisotropy = 4;
-  return texture;
+  target.texture.anisotropy = 4;
+  normalTarget.texture.anisotropy = 4;
+  return { albedo: target.texture, normal: normalTarget.texture };
 }

@@ -363,11 +363,8 @@ function lightPool(shader) {
   `);
 }
 
-/** Wind sway for GLB trees (bending grows with height) plus the far LOD dither fade. */
-function treeWind(shader, material) {
-  bindUniforms(shader);
-  addFoliageSeason(shader, material.userData.shaderParams?.deciduous ? 1 : 0);
-  shader.vertexShader = replace(shader.vertexShader, "#include <begin_vertex>", /* glsl */ `
+/** Tree sway: bending grows with height; phase per instance. Shared by colour and shadow passes. */
+const TREE_SWAY = /* glsl */ `
     #ifdef USE_INSTANCING
       vec3 pszInstance = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
     #else
@@ -378,10 +375,22 @@ function treeWind(shader, material) {
     vec2 pszSway = vec2(sin(uTime * 1.4 + pszPhase), cos(uTime * 1.1 + pszPhase * 1.7) * 0.6);
     pszSway += vec2(sin(uTime * 3.7 + pszPhase * 3.0), cos(uTime * 4.3 + pszPhase * 2.0)) * 0.25;
     transformed.xz += pszSway * uWind * 0.0045 * pszHeight * pszHeight;
-  `);
+`;
+
+/** Wind sway for GLB trees (bending grows with height) plus the far LOD dither fade. */
+function treeWind(shader, material) {
+  bindUniforms(shader);
+  addFoliageSeason(shader, material.userData.shaderParams?.deciduous ? 1 : 0);
+  shader.vertexShader = replace(shader.vertexShader, "#include <begin_vertex>", TREE_SWAY);
   shader.fragmentShader = replace(shader.fragmentShader, "#include <clipping_planes_fragment>", /* glsl */ `
     if (length(vViewPosition) > mix(uLodFadeStart, uLodFadeEnd, pszDither())) discard;
   `);
+}
+
+/** Shadow-map depth of swaying trees (customDepthMaterial), so shadows move with the crowns. */
+function treeWindDepth(shader) {
+  bindUniforms(shader);
+  shader.vertexShader = replace(shader.vertexShader, "#include <begin_vertex>", TREE_SWAY);
 }
 
 /**
@@ -417,22 +426,53 @@ function crownWind(shader) {
   `);
 }
 
-/** Grass blades near the player: sway with height, shrink towards the edge of the field. */
+/**
+ * Shared by grass and flowers: the tufts thin out towards the edge of the field (each one
+ * disappears at its own random distance, shrinking over a short band instead of popping),
+ * and bend away from the wind in gusts rolling across the meadow plus a light flutter.
+ * Needs pszRoot and pszPhase; scales `transformed` and displaces its xz.
+ */
+const GRASS_FIELD = /* glsl */ `
+      float pszDistance = distance(pszRoot.xz, uGrassCenter.xz);
+      float pszKeep = 1.0 - smoothstep(uGrassRadius * 0.45, uGrassRadius, pszDistance);
+      float pszPick = pszHash(pszRoot.xz * 1.37 + 0.5) * 0.92;
+      transformed *= smoothstep(pszPick, pszPick + 0.08, pszKeep);
+      vec3 pszWindWorld = vec3(0.8, 0.0, 0.6);
+      float pszGust = pszNoise(pszRoot.xz * 0.045 - pszWindWorld.xz * uTime * 1.7);
+      pszGust = pszGust * pszGust * 1.6;
+      // Wind direction in the instance's own (rotated) frame.
+      vec2 pszWindLocal = vec2(dot(pszWindWorld, normalize(instanceMatrix[0].xyz)), dot(pszWindWorld, normalize(instanceMatrix[2].xyz)));
+      vec2 pszFlutter = vec2(sin(uTime * 2.6 + pszPhase), cos(uTime * 2.1 + pszPhase * 1.3));
+      transformed.xz += (pszWindLocal * (0.25 + pszGust) * 1.6 + pszFlutter * 0.3) * uWind * transformed.y * transformed.y;
+`;
+
+/** Ground's dry and lush patches (same noise as the `ground` shader), at the tuft's root. */
+const GROUND_PATCHES = /* glsl */ `
+      float pszDry = smoothstep(0.5, 0.85, pszNoise(pszRoot.xz * 0.025) * 0.7 + pszNoise(pszRoot.xz * 0.09) * 0.3);
+      float pszLush = smoothstep(0.55, 0.85, pszNoise(pszRoot.xz * 0.04 + 17.0));
+      vPszPatch = mix(vec3(1.0), vec3(1.12, 1.03, 0.72), pszDry * 0.55) * mix(vec3(1.0), vec3(0.8, 0.92, 0.78), pszLush * 0.5);
+`;
+
+/**
+ * Grass blades near the player. Instance colour = the lawn under the tuft, vertex colour =
+ * shading along the blade; the ground's patches, season, wetness and snow are applied the
+ * same way as on the lawn, so tufts grow out of the ground instead of standing on it.
+ */
 function grassBlades(shader) {
   bindUniforms(shader, { uGrassCenter: sharedUniforms.uGrassCenter, uGrassRadius: sharedUniforms.uGrassRadius });
-  shader.vertexShader = "uniform vec3 uGrassCenter;\nuniform float uGrassRadius;\n" +
+  shader.vertexShader = "uniform vec3 uGrassCenter;\nuniform float uGrassRadius;\nvarying vec3 vPszPatch;\n" +
     replace(shader.vertexShader, "#include <begin_vertex>", /* glsl */ `
       vec3 pszRoot = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
-      float pszEdge = 1.0 - smoothstep(uGrassRadius * 0.7, uGrassRadius, distance(pszRoot.xz, uGrassCenter.xz));
-      transformed *= pszEdge;
+      float pszPhase = dot(pszRoot.xz, vec2(0.31, 0.23));
+      ${GROUND_PATCHES}
       // Under snow only the tips show; autumn grass lies a little lower.
       transformed.y *= 1.0 - uSnow * 0.65 - uSeason.z * 0.1;
-      float pszPhase = dot(pszRoot.xz, vec2(0.31, 0.23));
-      transformed.xz += vec2(sin(uTime * 2.1 + pszPhase), cos(uTime * 1.7 + pszPhase)) * uWind * 0.12 * transformed.y * transformed.y;
+      ${GRASS_FIELD}
     `);
   // Both sides of a blade shade like the lawn (no flipped, dark back faces).
-  shader.fragmentShader = replace(shader.fragmentShader, "#include <normal_fragment_begin>", "normal = normalize(vNormal);");
+  shader.fragmentShader = "varying vec3 vPszPatch;\n" + replace(shader.fragmentShader, "#include <normal_fragment_begin>", "normal = normalize(vNormal);");
   shader.fragmentShader = replace(shader.fragmentShader, "#include <color_fragment>", `
+    diffuseColor.rgb *= vPszPatch * mix(1.0, 0.72, uWetness);
     diffuseColor.rgb = pszSeasonGrass(diffuseColor.rgb);
     diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.82, 0.85, 0.88), uSnow * 0.55);
   `);
@@ -444,11 +484,10 @@ function flowers(shader) {
   shader.vertexShader = "uniform vec3 uGrassCenter;\nuniform float uGrassRadius;\n" +
     replace(shader.vertexShader, "#include <begin_vertex>", /* glsl */ `
       vec3 pszRoot = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
-      float pszEdge = 1.0 - smoothstep(uGrassRadius * 0.7, uGrassRadius, distance(pszRoot.xz, uGrassCenter.xz));
-      float pszBloom = uSeason.x * 0.8 + uSeason.y + uSeason.z * 0.15;
-      transformed *= pszEdge * pszBloom;
       float pszPhase = dot(pszRoot.xz, vec2(0.29, 0.21));
-      transformed.xz += vec2(sin(uTime * 2.3 + pszPhase), cos(uTime * 1.9 + pszPhase)) * uWind * 0.1 * transformed.y * transformed.y;
+      float pszBloom = uSeason.x * 0.8 + uSeason.y + uSeason.z * 0.15;
+      transformed *= pszBloom;
+      ${GRASS_FIELD}
     `);
   // Stems (dark vertex colour) stay green; only the white heads take the instance colour.
   shader.vertexShader = replace(shader.vertexShader, "#include <color_vertex>", "if (color.r < 0.5) vColor.xyz = color.xyz;");
@@ -499,7 +538,89 @@ function impostor(shader, material) {
   `);
 }
 
-const PATCHES = { wet, ground, field, facade, roof, lamp, lightPool, treeWind, crownWind, grassBlades, flowers, impostor };
+/**
+ * Lit tree impostor (foliage.js): a card turning about Y towards the camera. The two atlas
+ * frames around the viewing direction are blended (no popping as the camera circles), the
+ * colour is un-premultiplied from the black bake background (no dark fringes in mip levels),
+ * alpha coverage is kept in small mips (distant forests do not thin out) and the baked
+ * normals light it per pixel like the GLB trees. Cards closer than the LOD fade collapse in
+ * the vertex shader, so they cost no fragments where the GLB trees stand.
+ */
+function treeImpostor(shader, material) {
+  const frames = (material.userData.shaderParams?.frames ?? 12).toFixed(1);
+  bindUniforms(shader, {
+    uNormalAtlas: { value: material.userData.normalAtlas ?? null },
+    uCardRadius: { value: material.userData.shaderParams?.cardRadius ?? 10 },
+  });
+  const varyings = /* glsl */ `
+    varying float vPszLeafVariation;
+    varying vec3 vPszWorld;
+    varying vec2 vPszUv0;
+    varying vec2 vPszUv1;
+    varying float vPszBlend;
+    varying vec3 vPszRight;
+    varying vec3 vPszToCamera;
+  `;
+  shader.vertexShader = varyings + "uniform float uCardRadius;\n" + replace(shader.vertexShader, "#include <project_vertex>", /* glsl */ `
+    vec3 pszRoot = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
+    float pszScaleX = length(vec3(instanceMatrix[0][0], instanceMatrix[0][1], instanceMatrix[0][2]));
+    float pszScaleY = length(vec3(instanceMatrix[1][0], instanceMatrix[1][1], instanceMatrix[1][2]));
+    vec3 pszToCamera = cameraPosition - pszRoot;
+    float pszDistance = length(pszToCamera);
+    pszToCamera.y = 0.0;
+    pszToCamera = normalize(pszToCamera + vec3(1e-5, 0.0, 0.0));
+    vec3 pszRight = normalize(cross(vec3(0.0, 1.0, 0.0), pszToCamera));
+    vec3 pszWorld = pszRoot + pszRight * position.x * pszScaleX + vec3(0.0, position.y * pszScaleY, 0.0);
+    float pszYaw = atan(-instanceMatrix[0][2], instanceMatrix[0][0]);
+    float pszFrame = mod((atan(pszToCamera.x, pszToCamera.z) - pszYaw) / (6.2831853 / ${frames}), ${frames});
+    float pszFrame0 = floor(pszFrame);
+    vPszBlend = pszFrame - pszFrame0;
+    vPszUv0 = vec2((uv.x + pszFrame0) / ${frames}, uv.y);
+    vPszUv1 = vec2((uv.x + mod(pszFrame0 + 1.0, ${frames})) / ${frames}, uv.y);
+    vPszRight = pszRight;
+    vPszToCamera = pszToCamera;
+    vPszLeafVariation = pszHash(pszRoot.xz * 0.37);
+    vPszWorld = pszWorld;
+    mvPosition = viewMatrix * vec4(pszWorld, 1.0);
+    gl_Position = projectionMatrix * mvPosition;
+    // Inside the GLB range: outside the clip volume, so the card is never rasterised.
+    if (pszDistance + uCardRadius * max(pszScaleX, pszScaleY) < uLodFadeStart) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  `);
+  shader.fragmentShader = varyings + "uniform sampler2D uNormalAtlas;\n" + shader.fragmentShader;
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <clipping_planes_fragment>", /* glsl */ `
+    if (length(vViewPosition) < mix(uLodFadeStart, uLodFadeEnd, pszDither())) discard;
+  `);
+  shader.fragmentShader = shader.fragmentShader.replace("#include <map_fragment>", /* glsl */ `
+    float pszT = smoothstep(0.15, 0.85, vPszBlend);
+    // Blend only between frames (the same for the whole card, so the branch is coherent).
+    vec2 pszUvA = pszT < 0.5 ? vPszUv0 : vPszUv1;
+    vec2 pszUvB = pszT < 0.5 ? vPszUv1 : vPszUv0;
+    float pszW = min(pszT, 1.0 - pszT);
+    vec4 pszTexel = texture2D(map, pszUvA);
+    if (pszW > 0.0) pszTexel = mix(pszTexel, texture2D(map, pszUvB), pszW);
+    pszTexel.rgb /= max(pszTexel.a, 1e-3);
+    vec2 pszTexels = vPszUv0 * vec2(textureSize(map, 0));
+    float pszLod = 0.5 * log2(max(dot(dFdx(pszTexels), dFdx(pszTexels)), dot(dFdy(pszTexels), dFdy(pszTexels))));
+    pszTexel.a *= 1.0 + max(pszLod, 0.0) * 0.3;
+    diffuseColor *= pszTexel;
+  `);
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <color_fragment>",
+    `diffuseColor.rgb = pszSeasonFoliage(diffuseColor.rgb, vPszLeafVariation, ${material.userData.shaderParams?.deciduous ? "1.0" : "0.0"});`);
+  shader.fragmentShader = shader.fragmentShader.replace("#include <normal_fragment_begin>", /* glsl */ `
+    float faceDirection = 1.0;
+    vec3 pszBaked = texture2D(uNormalAtlas, pszUvA).xyz;
+    if (pszW > 0.0) pszBaked = mix(pszBaked, texture2D(uNormalAtlas, pszUvB).xyz, pszW);
+    pszBaked = pszBaked * 2.0 - 1.0;
+    vec3 pszNormalWorld = normalize(vPszRight * pszBaked.x + vec3(0.0, 1.0, 0.0) * pszBaked.y + normalize(vPszToCamera) * pszBaked.z);
+    vec3 normal = normalize((viewMatrix * vec4(pszNormalWorld, 0.0)).xyz);
+    vec3 nonPerturbedNormal = normal;
+  `);
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <emissivemap_fragment>", /* glsl */ `
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.9, 0.92, 0.96), pszSnowAmount(vPszWorld, pszNormalWorld.y) * 0.75);
+  `, "before");
+}
+
+const PATCHES = { wet, ground, field, facade, roof, lamp, lightPool, treeWind, treeWindDepth, crownWind, grassBlades, flowers, impostor, treeImpostor };
 
 /** Idempotently installs the shader extension named by `material.userData.shader`. */
 export function applyMaterialShader(material) {

@@ -10,27 +10,62 @@ import { SMAAPass } from "three/addons/postprocessing/SMAAPass.js";
  * Render → GTAO (ambient occlusion) → bloom (lamps, signals, sun) → tone mapping → SMAA.
  * The scene is rendered into a half-float target, so emissive values above 1 survive until
  * the bloom pass. SMAA replaces MSAA, which a post-processed target would not get anyway.
+ *
+ * GTAO draws its own normal/depth pass of the scene. It uses a copy of the camera with a short
+ * far plane: the AO radius is well under a pixel beyond it, so far geometry would cost a whole
+ * second scene pass for nothing, and the shorter depth range is more precise near the car.
  */
+const AO_FAR = 320;
+const AO_MIN_PIXELS = 3;
 export function createPostprocessing({ renderer, scene, camera }) {
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
-  const target = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType });
+  // Stencil: the tiles' ground marks where it is drawn, so the coarse base ground skips it.
+  const target = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, stencilBuffer: true });
   const composer = new EffectComposer(renderer, target);
   const renderPass = new RenderPass(scene, camera);
-  const aoPass = new GTAOPass(scene, camera, size.x, size.y);
+  let viewCamera = camera;
+  const aoCamera = camera.clone();
+  const syncAoCamera = () => {
+    aoCamera.copy(viewCamera, false);
+    aoCamera.far = Math.min(viewCamera.far, AO_FAR);
+    aoCamera.updateProjectionMatrix();
+    aoCamera.updateMatrixWorld();
+  };
+  syncAoCamera();
+  const aoPass = new GTAOPass(scene, aoCamera, size.x, size.y);
   aoPass.output = GTAOPass.OUTPUT.Default;
   // GTAO renders depth/normals with one opaque override material, so transparent and
   // alpha-tested meshes (car contact shadow, lamp light pools, tree impostor cards, fence
   // mesh) would turn into solid rectangles and leave square AO halos. Hide them for that
   // pass, next to the points/lines GTAOPass already hides.
+  // Objects whose bounding sphere spans only a few pixels get no visible AO either, but each
+  // would cost a draw call in that pass: they are skipped too.
+  const sphere = new THREE.Sphere();
+  const aoCameraPosition = new THREE.Vector3();
   aoPass._overrideVisibility = function overrideVisibility() {
     const cache = this._visibilityCache;
+    this.camera.getWorldPosition(aoCameraPosition);
+    // Projected radius in pixels = radius / distance * pixelsPerUnit.
+    const pixelsPerUnit = (this.normalRenderTarget.height / 2) / Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2));
+    const minimumRatio = AO_MIN_PIXELS / pixelsPerUnit;
     this.scene.traverse((object) => {
       if (!object.visible) return;
       const material = object.material;
       const seeThrough = Array.isArray(material)
         ? material.some((entry) => entry.transparent || entry.alphaTest > 0)
         : material && (material.transparent || material.alphaTest > 0);
-      if (object.isPoints || object.isLine || object.isLine2 || seeThrough) {
+      let tiny = false;
+      if (object.isMesh && !seeThrough) {
+        const bounds = object.isInstancedMesh ? object.boundingSphere : object.geometry.boundingSphere;
+        if (bounds && (!object.isInstancedMesh || object.count > 0)) {
+          sphere.copy(bounds).applyMatrix4(object.matrixWorld);
+          const distance = sphere.center.distanceTo(aoCameraPosition) - sphere.radius;
+          tiny = distance > 0 && sphere.radius < distance * minimumRatio;
+        }
+      }
+      // Grass tufts (userData.noAO) are shaded dark at the root instead: thin blades only add
+      // noise to AO and would cost a second pass of every tuft.
+      if (object.isPoints || object.isLine || object.isLine2 || seeThrough || tiny || object.userData.noAO) {
         object.visible = false;
         cache.push(object);
       }
@@ -71,7 +106,7 @@ export function createPostprocessing({ renderer, scene, camera }) {
     },
     setCamera(nextCamera) {
       renderPass.camera = nextCamera;
-      aoPass.camera = nextCamera;
+      viewCamera = nextCamera;
     },
     /** Bloom is stronger at night, when lamps and headlights carry the image. */
     setNight(value) {
@@ -81,6 +116,7 @@ export function createPostprocessing({ renderer, scene, camera }) {
     },
     resize,
     render(dt) {
+      if (aoPass.enabled) syncAoCamera();
       composer.render(dt);
     },
   };

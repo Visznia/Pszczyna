@@ -15,6 +15,7 @@ import { createSettingsSchema, createSettingsStore } from "./settings.js";
 import { createPostprocessing } from "./postprocessing.js";
 import { bakeTreeImpostors } from "./treeImpostors.js";
 import { createGrassField } from "./grassField.js";
+import { createTreeSystem } from "./foliage.js";
 
 const app = document.querySelector("#app");
 // Relative to the page, so the game also runs from a subdirectory (GitHub Pages).
@@ -89,6 +90,9 @@ const gameWorld = new GameWorld(scene, physicsSink, gameConfig);
 await gameWorld.load(worldBaseUrl);
 // Tile materials reference the impostor atlases by name, so they must exist before streaming.
 await bakeTreeImpostors(renderer, gameWorld);
+// Draws every tile's trees (GLB near, lit impostor cards far) in a few instanced meshes.
+const treeSystem = await createTreeSystem({ scene, world: gameWorld, shadowLight: sun });
+gameWorld.treeSystem = treeSystem;
 const minimap = createMinimap(app, gameWorld, gameConfig.minimap);
 const spawn = getSavedSpawn(gameWorld);
 const tileStreamer = createTileStreamer({
@@ -120,6 +124,7 @@ const postprocessing = createPostprocessing({ renderer, scene, camera: cameraCon
 const grassField = createGrassField(scene, gameWorld);
 window.pszczyna = {
   gameWorld, tileStreamer, car, scene, renderer, environment, postprocessing, camera: cameraController.camera,
+  treeSystem, grassField,
 };
 const spawnPicker = createSpawnPicker(app, gameWorld, car);
 const osmEditor = STATIC_BUILD ? { isOpen: () => false } : createOsmEditor(app);
@@ -338,6 +343,8 @@ function animate(now = performance.now()) {
     hud.setSpeedLimit(location.speedLimit);
     locationUpdateTime = 0;
   }
+  cameraController.camera.updateMatrixWorld();
+  treeSystem.update(cameraController.camera, car.position, dt);
   postprocessing.render(dt);
 
   fpsFrames++;

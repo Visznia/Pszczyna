@@ -349,9 +349,18 @@ kępki trawy.
 - **Fasady w shaderze** (`client/materialShaders.js`): okna, ramy, parapety, cokół i drzwi
   wynikają z wysokości i rodzaju budynku (cegła, drewno, wielka płyta, tynk); szyby odbijają
   niebo, nocą część okien się świeci. Dachy: dachówka, blacha lub płaski.
-- **Roślinność**: drzewa GLB kołyszą się na wietrze i z daleka płynnie (dithering) przechodzą
-  w impostory — 8-kątowe atlasy wypalane przy starcie (`client/treeImpostors.js`). Gęsta
-  trawa GPU rośnie w promieniu ~44 m od auta (`client/grassField.js`), żywopłoty
+- **Roślinność** (`client/foliage.js`, `client/grassField.js`): kafelki przysyłają tylko dane
+  drzew (położenie, skala, obrót, odcień), a system drzew rysuje je w kilku wywołaniach:
+  bliskie drzewa (do ok. 190 m) jako kołyszące się modele GLB, odrzucane poza kadrem co
+  klatkę, a wszystkie dalsze jako impostory. Atlasy impostorów (12 kątów) są wypalane przy
+  starcie razem z atlasem normalnych (`client/treeImpostors.js`), więc dalekie drzewa są
+  oświetlone tak jak modele; sąsiednie klatki atlasu przenikają się przy obrocie kamery,
+  a przezroczystość zachowuje pokrycie w mipmapach (lasy z daleka nie rzedną). Do mapy
+  cieni trafiają tylko drzewa, których cień może paść w okolicy auta (osobna warstwa), z tym
+  samym kołysaniem co modele. Gęsta trawa GPU rośnie w promieniu ~50 m od auta: każda kępka ma
+  kolor trawnika pod nią (tekstura × odcień użytku) i jego plamy suchej i soczystej trawy,
+  rzednie ku krawędzi zamiast się urywać, a wiatr przechodzi po łąkach falami. Nowe komórki
+  trawy powstają w małym budżecie czasu na klatkę, więc jazda nie przycina. Żywopłoty
   (`barrier=hedge`) to rzędy krzewów.
 - **Detale OSM**: słupki (`barrier=bollard`), hydranty, szyldy sklepów z nazwą z OSM
   (tekstura generowana w workerze), ogrodzenia z siatki ze słupkami, znak D-15 przy
@@ -370,6 +379,11 @@ są przesyłane jako odwołania, a identyczne materiały współdzielone między
 naraz) i zwalnia geometrię oraz kolizje kafelków oddalonych o ponad dwa kafelki poza ten zasięg.
 Na starcie czekamy tylko na okolicę punktu startowego (`graphics.startupTileRadius`, domyślnie
 300 m) — gra startuje w ~0,7 s zamiast ~8 s. W konsoli dostępne jest `pszczyna.tileStreamer.stats()`.
+
+GTAO rysuje własny przebieg normalnych i głębi kamerą o bliskiej płaszczyźnie odcięcia
+(320 m — dalej promień AO jest mniejszy od piksela) i pomija obiekty mniejsze niż kilka
+pikseli oraz kępki trawy. Zgrubny teren całej mapy rysuje się tylko tam, gdzie nie ma terenu
+wczytanego kafelka (bufor szablonu), zamiast leżeć pod nim jako niewidoczna warstwa.
 
 Kolizje budynków są łączone w jedną siatkę na kafelek. Presety ograniczają rozdzielczość
 renderowania i koszt cieni; mapa cieni odświeża się co kilka klatek, a drzewa nie rzucają

@@ -1,4 +1,4 @@
-import { loadModelParts } from "./world.js";
+import { loadModelParts, markTileGround } from "./world.js";
 import { createSceneDeserializer, disposeTileGroup } from "./sceneTransfer.js";
 
 const MAX_IN_FLIGHT = 2;
@@ -73,6 +73,7 @@ export function createTileStreamer({ scene, world, physics, minimap, baseUrl, ga
       scene.add(group);
       group.traverse((object) => {
         if (object.userData.treeBatch) world.registerTreeBatch(object);
+        if (object.name === "tileGround") markTileGround(object.material);
       });
       const colliders = message.colliders.map((collider) => collider.kind === "heightfield"
         ? physics.addHeightfield(collider)
