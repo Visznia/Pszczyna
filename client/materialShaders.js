@@ -145,6 +145,26 @@ function ground(shader) {
   shader.vertexShader = WORLD_POSITION_VARYING.vertexHead + replace(
     shader.vertexShader, "#include <begin_vertex>", WORLD_POSITION_VARYING.vertexBody
   );
+  // shaderParams.depthDrop (a tile's ground): depth is written as if the surface lay that many
+  // metres lower, so ground layers painted on it (no depth writes) and ditches pass the test
+  // while a hill still hides what lies behind it.
+  // The vertex keeps its true clip position and the lowered depth is worked out per fragment:
+  // a depth patched into gl_Position.z is not linear in clip space, so triangles cut by the
+  // near plane (the ground right under and behind the camera) got wrong depths after
+  // clipping, came out in front of the road and made it flicker while driving.
+  const depthDrop = Number(material?.userData?.shaderParams?.depthDrop);
+  if (depthDrop > 0) {
+    shader.vertexShader = "varying vec2 vPszDropDepth;\n" + replace(shader.vertexShader, "#include <project_vertex>", /* glsl */ `
+      vec4 pszDropClip = projectionMatrix * vec4(mvPosition.xyz - ${depthDrop.toFixed(3)} * (viewMatrix * vec4(0.0, 1.0, 0.0, 0.0)).xyz, 1.0);
+      vPszDropDepth = pszDropClip.zw;
+    `);
+    shader.fragmentShader = "varying vec2 vPszDropDepth;\n" + replace(shader.fragmentShader, "#include <clipping_planes_fragment>", /* glsl */ `
+      // Never nearer than the surface itself (looking up, the lowered point can come closer).
+      gl_FragDepth = vPszDropDepth.y > 0.0
+        ? clamp(0.5 * vPszDropDepth.x / vPszDropDepth.y + 0.5, gl_FragCoord.z, 1.0)
+        : gl_FragCoord.z;
+    `);
+  }
   shader.fragmentShader = "varying vec3 vPszWorld;\n" + replace(
     shader.fragmentShader,
     "#include <map_fragment>",
