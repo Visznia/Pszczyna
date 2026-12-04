@@ -310,3 +310,26 @@ test("zebra crossing bars run along the road and repeat across it", () => {
     assert.ok(alongRoad > acrossRoad * 4, `bar ${quad} is ${alongRoad} x ${acrossRoad}`);
   }
 });
+
+test("a house plot gets a lawn, an apron, a landing and a path to the driveway", async () => {
+  const { buildPlots } = await import("../client/roadsideDetails.js");
+  const world = createWorld();
+  world.tileRect = { minX: -100, maxX: 100, minZ: -100, maxZ: 100 };
+  world.pendingGardenTrees = [];
+  world.tilePlotZones = [];
+  const building = { id: 9, kind: "house", height: 7 };
+  const road = { a: { x: -100, z: 0 }, b: { x: 100, z: 0 }, width: 6 };
+  const footprint = { points: [{ x: 0, z: 8 }, { x: 10, z: 8 }, { x: 10, z: 16 }, { x: 0, z: 16 }], building };
+  world.tilePlotHouses = buildPlots([footprint], { roadsNear: () => [road] }).houses;
+  world.addGardens();
+
+  assert.ok(world.scene.getObjectByName("gardenLawns"), "a mown lawn over the plot");
+  assert.ok(world.scene.getObjectByName("driveways"));
+  const paving = world.scene.getObjectByName("gardenPaving");
+  assert.ok(paving, "the landing (flush on flat ground) and the path are paved");
+  assert.equal(world.tilePlotZones.length, 1);
+  const [zone] = world.tilePlotZones;
+  assert.ok(zone.bare.length >= 3, "driveway, landing and path keep grass off");
+  // The door wall is the first (street) wall, so the landing lies in front of it.
+  assert.ok(zone.bare.some((quad) => quad.every((point) => point.z <= 8 + 1e-6 && point.z >= 6.8 - 1e-6)));
+});

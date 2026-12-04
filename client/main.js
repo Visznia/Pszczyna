@@ -36,7 +36,9 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+// PCF: filtered shadows whose edge width is the light's shadow.radius ("Miękkość cieni").
+// PCFSoftShadowMap is deprecated in three r182 and falls back to unfiltered BASIC shadows.
+renderer.shadowMap.type = THREE.PCFShadowMap;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = graphicsConfig.exposure ?? 1.15;
@@ -190,6 +192,8 @@ function applyDriving() {
     steeringReturn: settings.get("steeringReturn"),
     handbrakeSlide: settings.get("handbrakeSlide"),
     stability: settings.get("stabilityAssist"),
+    countersteer: settings.get("countersteerAssist"),
+    driveBias: settings.get("driveBias"),
     speedLimit: settings.get("speedLimiter"),
     bodyMotion: settings.get("bodyMotion"),
   });
@@ -244,7 +248,7 @@ const SETTING_APPLIERS = {
   minimapRange: () => minimap.setOptions({ range: settings.get("minimapRange") }),
   minimapRotate: () => minimap.setOptions({ rotate: settings.get("minimapRotate") }),
 };
-for (const key of ["enginePower", "tireGrip", "brakeStrength", "steeringSpeed", "steeringReturn", "handbrakeSlide", "stabilityAssist", "speedLimiter", "bodyMotion"]) {
+for (const key of ["enginePower", "tireGrip", "brakeStrength", "steeringSpeed", "steeringReturn", "handbrakeSlide", "countersteerAssist", "driveBias", "stabilityAssist", "speedLimiter", "bodyMotion"]) {
   SETTING_APPLIERS[key] = applyDriving;
 }
 for (const key of ["showHud", "showSpeedometer", "showSpeedLimit", "showFps", "showMinimap", "showLocation", "showControls", "uiScale"]) {

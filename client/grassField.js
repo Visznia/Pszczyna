@@ -183,7 +183,7 @@ export function createGrassField(scene, world, { radius = 50, density = 70 } = {
     const flowerMatrices = [];
     const flowerColors = [];
     const tint = new THREE.Color();
-    const info = { kind: null };
+    const info = { kind: null, mown: false };
     const attempts = Math.round(tuftsPerCell * 1.8);
     for (let index = 0; index < attempts; index++) {
       const x = minX + hash(cellX * 131 + index, cellZ, 11) * CELL;
@@ -191,7 +191,8 @@ export function createGrassField(scene, world, { radius = 50, density = 70 } = {
       const wild = world.grassAt(x, z, areas, info);
       if (wild < 0 || (index >= tuftsPerCell && hash(index, cellX ^ cellZ, 53) > wild)) continue;
       const scale = 0.7 + hash(index, cellX + cellZ, 17) * 0.8;
-      const tall = 1 + wild * (1.2 + hash(index, cellX, 29) * 1.2);
+      // A mown garden lawn is short and even.
+      const tall = info.mown ? 0.5 + hash(index, cellX, 29) * 0.15 : 1 + wild * (1.2 + hash(index, cellX, 29) * 1.2);
       const ground = world.heightAt?.(x, z) ?? 0;
       dummy.position.set(x, ground, z);
       dummy.rotation.set(0, hash(index, cellX - cellZ, 19) * Math.PI * 2, 0);
@@ -234,6 +235,22 @@ export function createGrassField(scene, world, { radius = 50, density = 70 } = {
       }
     }
     return list.sort((a, b) => a.distance - b.distance);
+  }
+
+  /** Drops cells over areas whose grass changed (garden zones of a tile that came or went). */
+  function regrowChanged() {
+    const changes = world.grassChanges;
+    if (!changes?.length) return;
+    world.grassChanges = [];
+    for (const key of [...cells.keys()]) {
+      const [x, z] = key.split(":").map(Number);
+      const minX = x * CELL;
+      const minZ = z * CELL;
+      if (changes.some((box) => box.maxX >= minX && box.minX <= minX + CELL && box.maxZ >= minZ && box.minZ <= minZ + CELL)) {
+        cells.delete(key);
+        dirty = true;
+      }
+    }
   }
 
   /** Generates missing cells, nearest first, until the time budget is used up. */
@@ -311,6 +328,7 @@ export function createGrassField(scene, world, { radius = 50, density = 70 } = {
       }
       // The very first fill is done at once (behind the loading screen); after a jump (spawn
       // picker, reset) the cells around the car get a larger budget than when driving.
+      regrowChanged();
       const urgent = !cells.has(`${cellX}:${cellZ}`);
       generate(first ? Infinity : urgent ? BUILD_BUDGET_MS * 8 : BUILD_BUDGET_MS);
       if (dirty) rebuild();
