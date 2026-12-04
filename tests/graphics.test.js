@@ -115,14 +115,16 @@ test("a tile's buildings merge into one mesh plus one near-detail mesh with one 
   assert.ok(detailKinds.has(5) && detailKinds.has(6), "a door and the bakery's awning are details");
 });
 
-test("facade shader measures window and facade height from the building floor", () => {
+test("building shader measures window and facade height from the building floor", () => {
   const material = new THREE.MeshStandardMaterial();
-  material.userData.shader = "facade";
+  material.userData.shader = "building";
   applyMaterialShader(material);
   const shader = {
     uniforms: {},
-    vertexShader: "#include <begin_vertex>",
+    vertexShader: ["#include <begin_vertex>", "#include <project_vertex>"].join("\n"),
     fragmentShader: [
+      "void main() {",
+      "#include <map_fragment>",
       "#include <color_fragment>",
       "#include <roughnessmap_fragment>",
       "#include <metalnessmap_fragment>",
@@ -132,7 +134,8 @@ test("facade shader measures window and facade height from the building floor", 
 
   material.onBeforeCompile(shader);
 
-  assert.match(shader.vertexShader, /vPszY = uv\.y;/);
+  // uv is in metres up from the floor on walls; it reaches the fragment stage unchanged.
+  assert.match(shader.vertexShader, /vPszB = vec4\(uv, /);
 });
 
 test("impostor cards cover the model from every angle", () => {
