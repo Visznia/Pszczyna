@@ -115,6 +115,26 @@ test("a tile's buildings merge into one mesh plus one near-detail mesh with one 
   assert.ok(detailKinds.has(5) && detailKinds.has(6), "a door and the bakery's awning are details");
 });
 
+test("facade shader measures window and facade height from the building floor", () => {
+  const material = new THREE.MeshStandardMaterial();
+  material.userData.shader = "facade";
+  applyMaterialShader(material);
+  const shader = {
+    uniforms: {},
+    vertexShader: "#include <begin_vertex>",
+    fragmentShader: [
+      "#include <color_fragment>",
+      "#include <roughnessmap_fragment>",
+      "#include <metalnessmap_fragment>",
+      "#include <emissivemap_fragment>",
+    ].join("\n"),
+  };
+
+  material.onBeforeCompile(shader);
+
+  assert.match(shader.vertexShader, /vPszY = uv\.y;/);
+});
+
 test("impostor cards cover the model from every angle", () => {
   const box = new THREE.BoxGeometry(2, 6, 4).translate(0, 3, 0);
   const bounds = impostorBounds([{ geometry: box }]);
