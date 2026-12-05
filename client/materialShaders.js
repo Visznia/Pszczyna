@@ -444,7 +444,9 @@ function building(shader, material) {
       float t = vPszUv.x;
       float y = vPszUv.y;
       float len = vPszA.z;
-      float seed = vPszA.w;
+      // Integer per building, but interpolation jitters it by an ulp from pixel to pixel: round it,
+      // or every hash of it (room, curtains, lit or not) flips between neighbouring pixels.
+      float seed = floor(vPszA.w + 0.5);
       float flags = floor(vPszA.y + 0.5);
       float wallMaterial = mod(flags, 8.0);
       bool hasWindows = mod(floor(flags / 8.0), 2.0) > 0.5;
