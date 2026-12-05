@@ -94,16 +94,14 @@ test("handbrake turn makes the rear slide (large slip angle) and the car stays c
   assert.ok(Math.abs(car.body.angvel().y) < 0.3, "car keeps spinning after the handbrake");
 });
 
-test("a handbrake drift at roundabout speed holds on throttle and steering, and ends when released", () => {
+test("a handbrake flick at roundabout speed swings the rear out without a spin, and the car straightens when released", () => {
   const { car, run } = createCar();
   run(2.3, ["KeyW"]); // ~40 km/h
   run(0.35, ["KeyA", "Space"]);
   const angles = [];
-  run(4, ["KeyW", "KeyA"], () => angles.push(Math.abs(car.slipAngle)));
-  const held = angles.slice(-120);
-  assert.ok(Math.min(...held) > 0.3, `drift angle drops to ${Math.min(...held).toFixed(2)} rad while held`);
+  run(1.5, ["KeyW", "KeyA"], () => angles.push(Math.abs(car.slipAngle)));
+  assert.ok(Math.max(...angles) > 0.3, `drift angle only ${Math.max(...angles).toFixed(2)} rad`);
   assert.ok(Math.max(...angles) < 1.1, `spins out (${Math.max(...angles).toFixed(2)} rad)`);
-  assert.ok(car.getTelemetry().drifting);
   let recovered = null;
   run(3, [], (time) => {
     if (recovered === null && Math.abs(car.slipAngle) < 0.05 && Math.abs(car.body.angvel().y) < 0.1) recovered = time;
@@ -179,19 +177,62 @@ test("driving options from the settings: speed limiter, engine power and stabili
 });
 
 // Heading 0 drives towards -z.
-test("bumps in the road neither stop the car nor throw it about", () => {
+test("an uneven road costs little speed; a washboard makes the wheels hop but does not throw the car about", () => {
   const flat = createCar();
   flat.run(6, ["KeyW"]);
-  const bumpy = createCar((x, z) => 0.06 * Math.sin(z * 2.1) + 0.04 * Math.sin(x * 3.7));
+  const uneven = createCar((x, z) => 0.02 * Math.sin(z * 0.9) + 0.012 * Math.sin(x * 1.7 + z * 0.4));
+  uneven.run(6, ["KeyW"]);
+  assert.ok(uneven.speed() > flat.speed() * 0.95, `${(uneven.speed() * 3.6).toFixed(0)} vs ${(flat.speed() * 3.6).toFixed(0)} km/h`);
+
+  const washboard = createCar((x, z) => 0.06 * Math.sin(z * 2.1) + 0.04 * Math.sin(x * 3.7));
   let lowest = Infinity;
   let highest = -Infinity;
-  bumpy.run(6, ["KeyW"], () => {
-    const y = bumpy.car.body.translation().y;
+  washboard.run(6, ["KeyW"], () => {
+    const y = washboard.car.body.translation().y;
     lowest = Math.min(lowest, y);
     highest = Math.max(highest, y);
   });
-  assert.ok(bumpy.speed() > flat.speed() * 0.95, `${(bumpy.speed() * 3.6).toFixed(0)} vs ${(flat.speed() * 3.6).toFixed(0)} km/h`);
+  assert.ok(washboard.speed() > flat.speed() * 0.7, `${(washboard.speed() * 3.6).toFixed(0)} vs ${(flat.speed() * 3.6).toFixed(0)} km/h`);
   assert.ok(lowest > 0.3 && highest < 0.9, `body between ${lowest.toFixed(2)} and ${highest.toFixed(2)} m`);
+  assert.ok(Math.abs(washboard.car.body.angvel().y) < 0.2, "the bumps turn the car");
+});
+
+test("ABS stops shorter than locked wheels, and the body dives under braking", () => {
+  const stop = (abs) => {
+    const { car, run, speed } = createCar();
+    car.assists.abs = abs;
+    run(20, ["KeyW"], () => speed() > 100 / 3.6);
+    const start = car.body.translation();
+    let dive = 0;
+    let locked = 0;
+    run(8, ["KeyS"], () => {
+      dive = Math.min(dive, car.pitch);
+      if (speed() > 5) locked = Math.max(locked, car.wheelState.filter((wheel) => wheel.spin === 0).length);
+      return speed() < 0.2;
+    });
+    const end = car.body.translation();
+    return { distance: Math.hypot(end.x - start.x, end.z - start.z), dive, locked };
+  };
+  const withAbs = stop(true);
+  const without = stop(false);
+  assert.ok(withAbs.distance > 34 && withAbs.distance < 48, `100–0 km/h with ABS in ${withAbs.distance.toFixed(1)} m`);
+  assert.ok(without.distance > withAbs.distance * 1.08, `locked ${without.distance.toFixed(1)} vs ABS ${withAbs.distance.toFixed(1)} m`);
+  assert.equal(without.locked, 4, "without ABS the wheels lock");
+  assert.ok(withAbs.dive < -0.01, `nose dives ${withAbs.dive.toFixed(3)} rad`);
+});
+
+test("in a steady turn the body rolls outwards and the load moves onto the outer wheels", () => {
+  const { car, run } = createCar();
+  car.assists.speedLimit = 60;
+  run(10, ["KeyW"]);
+  run(4, ["KeyW", "KeyA"]);
+  const [frontLeft, frontRight, rearLeft, rearRight] = car.wheelState.map((wheel) => wheel.load);
+  // Turning left: the right (outer) side goes down, the left side up.
+  assert.ok(car.roll > 0.02 && car.roll < 0.09, `roll ${car.roll.toFixed(3)} rad`);
+  assert.ok(frontRight > frontLeft * 1.8 && rearRight > rearLeft * 1.5, `loads ${[frontLeft, frontRight, rearLeft, rearRight].map(Math.round)}`);
+  // The loads carry the car: their sum is its weight (plus the wheels').
+  const total = frontLeft + frontRight + rearLeft + rearRight;
+  assert.ok(Math.abs(total - config.mass * 9.81) < config.mass * 9.81 * 0.05, `total load ${total.toFixed(0)} N`);
 });
 
 test("the car climbs a grade slower, follows it up and holds on it when stopped", () => {

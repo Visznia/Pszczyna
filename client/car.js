@@ -56,8 +56,9 @@ export class Car {
     this.steeringAngle = 0;
     /**
      * Player-adjustable driving options (settings panel). Multipliers scale the values from
-     * game.json; `speedLimit` is km/h (0 = off); `handbrakeSlide` 0…1 is how much rear grip
-     * the handbrake takes away; `stability` turns on the ESP-style assist; `countersteer` 0…1
+     * game.json; `speedLimit` is km/h (0 = off); `handbrakeSlide` 0…1 is how hard the
+     * handbrake grips the rear wheels (from slowing them to locking them); `abs` keeps braked
+     * wheels from locking; `stability` turns on the ESP-style assist; `countersteer` 0…1
      * turns the front wheels into a slide by themselves and guards against spinning out;
      * `driveBias` 0…1 is the share of the engine's force on the rear wheels.
      */
@@ -69,6 +70,7 @@ export class Car {
       steeringReturn: 1,
       handbrakeSlide: 1 - (config.handbrakeRearGrip ?? 0.3),
       stability: false,
+      abs: true,
       countersteer: config.countersteerAssist ?? 1,
       driveBias: config.rearDriveShare ?? 0.85,
       speedLimit: 0,
@@ -83,6 +85,7 @@ export class Car {
     this.object = new THREE.Group();
     this.object.rotation.y = 0;
     this.scene.add(this.object);
+    this.resetSuspension();
     this.modelReady = this.createModel();
     this.createRigidBody();
     this.bindControls();
@@ -161,7 +164,7 @@ export class Car {
     this.vehicleModel.rotation.y = Math.PI;
     this.vehicleModel.position.y = -0.04;
     this.vehicleModel.add(gltf.scene);
-    // Visual-only body roll and pitch; the physics body stays level.
+    // Body pitch and roll from the suspension (the physics collider stays level).
     this.tilt = new THREE.Group();
     this.tilt.add(this.vehicleModel);
     gltf.scene.traverse((child) => {
@@ -174,9 +177,9 @@ export class Car {
     this.steeringNodes = ["steer-fr", "steer-fl"]
       .map((name) => gltf.scene.getObjectByName(name))
       .filter(Boolean);
+    // In the order of wheelState (front left, front right, rear left, rear right).
     this.wheels = ["wheel-fl", "wheel-fr", "wheel-rl", "wheel-rr"]
-      .map((name) => gltf.scene.getObjectByName(name))
-      .filter(Boolean);
+      .map((name) => gltf.scene.getObjectByName(name));
   }
 
   createRigidBody() {
@@ -237,15 +240,10 @@ export class Car {
     this.throttle = 0;
     this.brake = 0;
     this.handbrake = 0;
+    this.autoHold = false;
     this.longitudinalAcceleration = 0;
-    this.rearSlip = 0;
-    this.bodyRoll = 0;
-    this.bodyPitch = 0;
     this.lastGround = undefined;
-    this.surfacePitch = 0;
-    this.surfaceRoll = 0;
-    this.slopePitch = undefined;
-    this.slopeRoll = undefined;
+    this.resetSuspension();
     this.body.setTranslation({ x: this.resetPosition.x, y: this.groundHeight(this.resetPosition.x, this.resetPosition.z) + this.rideHeight + 0.1, z: this.resetPosition.z }, true);
     this.body.setLinvel({ x: 0, y: 0, z: 0 }, true);
     this.body.setAngvel({ x: 0, y: 0, z: 0 }, true);
@@ -258,6 +256,33 @@ export class Car {
     this.savePreviousState();
   }
 
+  /** Wheels at rest and the body level on its springs. */
+  resetSuspension() {
+    const wheelbase = this.config.wheelbase ?? 2.7;
+    const front = wheelbase * (this.config.frontAxleShare ?? 0.48);
+    const halfTrack = (this.config.track ?? 1.6) / 2;
+    this.wheelState = [
+      [front, halfTrack], [front, -halfTrack], [front - wheelbase, halfTrack], [front - wheelbase, -halfTrack],
+    ].map(([along, side]) => ({
+      along, side, front: along > 0,
+      spin: 0, steer: 0, load: 0, lastSurface: undefined, absRelease: false,
+      height: undefined, heightRate: 0, bodyHeight: 0, bodyRate: 0, suspensionForce: 0,
+      compression: 0, compressionRate: 0,
+      lateralDeflection: 0, longitudinalDeflection: 0, slipAngle: 0, slipRatio: 0,
+      forceForward: 0, forceLateral: 0,
+    }));
+    this.pitch = 0;
+    this.pitchRate = 0;
+    this.roll = 0;
+    this.rollRate = 0;
+    this.surfacePitch = 0;
+    this.surfaceRoll = 0;
+    this.slipAngle = 0;
+    this.wheelspin = false;
+    this.tiltAngles?.set(0, 0);
+    this.previousTilt?.set(0, 0);
+  }
+
   setSpawn(spawn) {
     if (![spawn.x, spawn.z, spawn.heading].every(Number.isFinite)) {
       throw new Error("Nieprawidłowy punkt startowy pojazdu");
@@ -268,26 +293,25 @@ export class Car {
   }
 
   /**
-   * One fixed physics step of the driving model.
+   * One fixed physics step of the driving model, integrated in `subSteps` sub-steps (tyres
+   * are stiff springs).
    *
-   * Longitudinal: engine with limited power (force falls off as P / v) and a traction limit,
-   * brakes, aerodynamic drag (∝ v²), rolling resistance and engine braking. Throttle and
-   * brake ramp in and out instead of switching instantly.
+   * Four wheels, each on its own suspension (spring with preload, damper, bump stop, and an
+   * anti-roll bar per axle) under a sprung body with heave, pitch and roll. The suspension
+   * forces are the tyres' loads, so weight shifts forwards under braking, backwards under
+   * throttle and outwards in a turn because the body actually dives, squats and rolls.
    *
-   * Lateral: a bicycle model with tyre slip angles. Each axle's side force follows a tyre
-   * curve (rising with the slip angle to a peak of μ·load, then easing down to a sliding
-   * level), limited further by what the axle's drive or brake force uses of its grip
-   * (friction circle). Load shifts between the axles with acceleration. Together the forces
-   * accelerate the car sideways and turn it through the yaw moment and inertia, so it settles
-   * into a turn, can under- or oversteer, and drifts: on the handbrake (locked rear), after a
-   * lift or a brake in a turn (rear unloaded) or on the throttle (the rear-biased drive eats
-   * the rear's side grip). Countersteer assist and a spin guard keep a slide catchable.
-   * Below a few m/s slip angles are ill-defined, so the model blends into kinematic steering
-   * (v·tanδ / wheelbase).
+   * Each wheel spins on its own: drive, brake, rolling-resistance and engine-braking torques
+   * against the tyre's longitudinal force. Tyre forces follow a normalized Pacejka curve of
+   * the combined slip (slip ratio and slip angle together), scaled by a load-sensitive
+   * friction coefficient. Slips come from tyre deflection with a relaxation length, so the
+   * tyres also work at walking pace and standstill (no kinematic fallback): the car holds
+   * on a slope, creeps, and turns in reverse the right way without special cases.
    *
-   * Vertical: the body is held above the surface under its four wheels by a damped spring
-   * (suspension) instead of resting on the ground colliders; the grade under the wheels pulls
-   * the car downhill. Tyres only push while the wheels touch (not in the air over a crest).
+   * Wheelspin, locked wheels, power oversteer, lift-off oversteer and handbrake slides come
+   * out of the model, not out of tuning switches. The ground is a height function: the
+   * body's collider never touches it, the suspension holds the car above it, and the
+   * grade under the wheels pulls the car downhill.
    */
   update(dt) {
     // Rapier retains accumulated forces between steps; apply only this step's forces.
@@ -298,8 +322,10 @@ export class Car {
     const wheelbase = config.wheelbase ?? 2.7;
     const front = wheelbase * (config.frontAxleShare ?? 0.48); // CoM → front axle
     const rear = wheelbase - front; // CoM → rear axle
+    const halfTrack = (config.track ?? 1.6) / 2;
     const assists = this.assists;
     const grip = (config.tireFriction ?? 1) * assists.grip;
+    const radius = config.wheelRadius ?? 0.32;
 
     const forwardKey = this.keys.has("KeyW") || this.keys.has("ArrowUp");
     const backwardKey = this.keys.has("KeyS") || this.keys.has("ArrowDown");
@@ -315,45 +341,45 @@ export class Car {
     forwardVector.normalize();
     const leftVector = new THREE.Vector3(forwardVector.z, 0, -forwardVector.x);
 
-    // --- suspension: the surface under the wheels ---------------------------------------------
+    // --- the surface under the wheels -----------------------------------------------------------
     const position = this.body.translation();
     const contactY = position.y - this.rideHeight;
-    const halfWheelbase = wheelbase / 2;
-    const halfTrack = (config.track ?? 1.6) / 2;
     const groundAt = (along, side) => this.groundHeight(
       position.x + forwardVector.x * along + leftVector.x * side,
       position.z + forwardVector.z * along + leftVector.z * side,
       contactY
     );
-    const frontLeft = groundAt(halfWheelbase, halfTrack);
-    const frontRight = groundAt(halfWheelbase, -halfTrack);
-    const rearLeft = groundAt(-halfWheelbase, halfTrack);
-    const rearRight = groundAt(-halfWheelbase, -halfTrack);
-    // The body rests on the four wheels; over a crest the middle of the car holds it up.
+    // Wheels: front left, front right, rear left, rear right (along: forward of the CoM,
+    // side: to the left).
+    const wheels = this.wheelState;
+    const surface = wheels.map((wheel) => groundAt(wheel.along, wheel.side));
+    const [frontLeft, frontRight, rearLeft, rearRight] = surface;
     const ground = Math.max((frontLeft + frontRight + rearLeft + rearRight) / 4, groundAt(0, 0));
-    const grade = (frontLeft + frontRight - rearLeft - rearRight) / (4 * halfWheelbase);
+    const grade = (frontLeft + frontRight - rearLeft - rearRight) / (2 * wheelbase);
     this.surfacePitch = Math.atan(grade);
     this.surfaceRoll = Math.atan((frontRight + rearRight - frontLeft - rearLeft) / (4 * halfTrack));
     const gravityAcceleration = gravity * this.body.gravityScale();
-    const groundSpeed = this.lastGround === undefined ? 0 : THREE.MathUtils.clamp((ground - this.lastGround) / dt, -15, 15);
-    this.lastGround = ground;
     let error = ground + this.rideHeight - position.y;
     if (error > MAX_STEP * 0.8) {
       // Sunk into the road (a step up the wall check let through): stand on it at once.
+      const groundSpeed = this.lastGround === undefined ? 0 : THREE.MathUtils.clamp((ground - this.lastGround) / dt, -15, 15);
       this.body.setTranslation({ x: position.x, y: ground + this.rideHeight, z: position.z }, true);
       this.body.setLinvel({ x: velocity.x, y: Math.max(velocity.y, groundSpeed), z: velocity.z }, true);
       velocity = this.body.linvel();
+      position.y = ground + this.rideHeight;
       error = 0;
+      for (const wheel of wheels) {
+        wheel.lastSurface = undefined;
+        wheel.height = undefined;
+      }
     }
-    // Wheels on the ground while the body is within the suspension's droop: they follow small
-    // bumps on their own, so a bumpy road does not cost grip.
-    const onGround = error > -(config.suspensionTravel ?? 0.3);
-    let lift = 0;
-    if (onGround) {
-      const omega = 2 * Math.PI * (config.suspensionFrequency ?? 1.6);
-      const zeta = config.suspensionDamping ?? 0.8;
-      lift = Math.max(0, mass * (gravityAcceleration + omega * omega * error + 2 * zeta * omega * (groundSpeed - velocity.y)));
-    }
+    this.lastGround = ground;
+    // How fast the road rises under each wheel (moves the dampers).
+    const surfaceRate = surface.map((height, index) => {
+      const last = wheels[index].lastSurface;
+      wheels[index].lastSurface = height;
+      return last === undefined ? 0 : THREE.MathUtils.clamp((height - last) / dt, -15, 15);
+    });
 
     // --- walls in the ground: too steep or too high a step ahead stops the car ----------------
     const horizontal = Math.hypot(velocity.x, velocity.z);
@@ -361,7 +387,7 @@ export class Car {
       const dirX = velocity.x / horizontal;
       const dirZ = velocity.z / horizontal;
       // Where the front (or back) bumper is heading, in the direction of travel.
-      const reach = Math.abs(dirX * forwardVector.x + dirZ * forwardVector.z) * halfWheelbase + 0.9;
+      const reach = Math.abs(dirX * forwardVector.x + dirZ * forwardVector.z) * wheelbase / 2 + 0.9;
       const probe = (distance) => this.groundHeight(position.x + dirX * distance, position.z + dirZ * distance, contactY);
       const near = probe(reach);
       const ahead = probe(reach + 0.5);
@@ -380,7 +406,7 @@ export class Car {
     // Vehicle frame: x forward, y left, yaw rate positive to the left (counter-clockwise).
     const vx = velocity.x * forwardVector.x + velocity.z * forwardVector.z;
     const vy = velocity.x * leftVector.x + velocity.z * leftVector.z;
-    let yawRate = this.body.angvel().y;
+    const yawRate = this.body.angvel().y;
     const speed = Math.abs(vx);
 
     // --- pedals ------------------------------------------------------------------------
@@ -391,95 +417,19 @@ export class Car {
       const rate = target > value ? rise : fall;
       return value + THREE.MathUtils.clamp(target - value, -rate * dt, rate * dt);
     };
+    // Stopped without the pedals, the brakes hold the car until a pedal is pressed (auto hold).
+    if (forwardKey || backwardKey) this.autoHold = false;
+    else if (Math.hypot(vx, vy) < 0.3) this.autoHold = true;
+    const holding = this.autoHold;
     this.throttle = ramp(this.throttle ?? 0, wantsThrottle ? 1 : 0, config.throttleRise ?? 2.5, config.throttleFall ?? 5);
-    this.brake = ramp(this.brake ?? 0, braking ? 1 : 0, config.brakeRise ?? 4, config.brakeFall ?? 8);
+    this.brake = ramp(this.brake ?? 0, braking ? 1 : holding ? 0.5 : 0, config.brakeRise ?? 4, config.brakeFall ?? 8);
+    // The handbrake engages quickly and lets go a little slower, so a slide ends smoothly.
+    this.handbrake = ramp(this.handbrake ?? 0, handbrake ? 1 : 0, config.handbrakeRise ?? 12, config.handbrakeFall ?? 5);
     const reversing = backwardKey && !braking;
 
-    // --- longitudinal forces --------------------------------------------------------------
-    let drive = 0;
-    if (this.throttle > 0) {
-      if (reversing) {
-        const reverseLimit = config.reverseSpeedLimit ?? 5.5;
-        drive = -this.throttle * (config.reverseForce ?? 3500) * THREE.MathUtils.clamp(reverseLimit + vx, 0, 1);
-      } else {
-        const maxSpeed = assists.speedLimit > 0
-          ? Math.min(config.maxSpeed ?? 38, assists.speedLimit / 3.6)
-          : (config.maxSpeed ?? 38);
-        const engineForce = assists.power *
-          Math.min(config.maxDriveForce ?? 7000, (config.enginePower ?? 72000) / Math.max(vx, 0.5));
-        drive = this.throttle * engineForce * THREE.MathUtils.clamp((maxSpeed - vx) / 2, 0, 1);
-      }
-    }
     // Body slip (drift) angle: between where the car points and where it goes.
     const travel = Math.max(Math.abs(vx), 0.5);
     const driftAngle = vx > 0 ? Math.atan2(vy, travel) : 0;
-    // Traction control (part of the stability assist): less power once the car slides.
-    if (assists.stability && drive > 0) {
-      drive *= 1 - 0.6 * THREE.MathUtils.smoothstep(Math.abs(driftAngle), 0.12, 0.3);
-    }
-    const direction = Math.sign(vx);
-    const rolling = Math.min(1, speed / 0.5);
-    let resist = -direction * (
-      (config.dragCoefficient ?? 0.42) * vx * vx +
-      (config.rollingResistance ?? 0.013) * mass * gravity * rolling +
-      (this.throttle < 0.05 ? (config.engineBraking ?? 450) * rolling : 0)
-    );
-    // The handbrake engages quickly and lets go a little slower, so a slide ends smoothly.
-    this.handbrake = ramp(this.handbrake ?? 0, handbrake ? 1 : 0, config.handbrakeRise ?? 12, config.handbrakeFall ?? 5);
-    let brakeForce = -direction * this.brake * (config.brakeForce ?? 9500) * assists.brakes;
-    let handbrakeForce = -direction * (config.handbrakeForce ?? 4500) * rolling * this.handbrake;
-    // Brakes and resistance only slow the car down, they never push it backwards.
-    const stopping = brakeForce + handbrakeForce + resist;
-    if (Math.abs(stopping) * dt / mass > speed) {
-      const scale = (speed * mass / dt) / Math.abs(stopping);
-      brakeForce *= scale;
-      handbrakeForce *= scale;
-      resist *= scale;
-    }
-
-    // --- axle loads: weight shifts back under throttle, forward under braking -------------
-    const staticFront = (mass * gravity * rear) / wheelbase;
-    const staticRear = (mass * gravity * front) / wheelbase;
-    const transfer = THREE.MathUtils.clamp(
-      mass * (this.longitudinalAcceleration ?? 0) * (config.centerOfMassHeight ?? 0.45) / wheelbase,
-      -staticRear * 0.4,
-      staticFront * 0.4
-    );
-    const frontLoad = staticFront - transfer;
-    const rearLoad = staticRear + transfer;
-
-    // --- longitudinal force per axle and what it leaves for cornering (friction circle) ----
-    const rearDrive = THREE.MathUtils.clamp(assists.driveBias ?? config.rearDriveShare ?? 0.85, 0, 1);
-    const brakeBias = config.brakeBiasFront ?? 0.65;
-    const frontDemand = drive * (1 - rearDrive) + brakeForce * brakeBias;
-    const rearDemand = drive * rearDrive + brakeForce * (1 - brakeBias);
-    const frontCapacity = grip * frontLoad;
-    const rearCapacity = grip * rearLoad;
-    const frontFx = THREE.MathUtils.clamp(frontDemand, -frontCapacity, frontCapacity);
-    const rearFx = THREE.MathUtils.clamp(rearDemand, -rearCapacity, rearCapacity);
-    // A spinning or locked tyre keeps only a part of its side grip.
-    const spinGrip = config.wheelspinSideGrip ?? 0.5;
-    const sideShare = (demand, capacity) =>
-      Math.max(spinGrip, Math.sqrt(Math.max(0, 1 - (demand / capacity) ** 2)));
-    // Rear tyres already sliding sideways spin up easily: throttle in a slide keeps the rear
-    // loose (and holds the drift), lifting off lets it grip again.
-    const rearPeakSlip = (2 * grip * staticRear) / (config.corneringStiffnessRear ?? 84000);
-    const rearSliding = THREE.MathUtils.smoothstep(Math.abs(this.rearSlip ?? 0) / rearPeakSlip, 1, 2.5);
-    const rearDriveUse = rearDemand > 0 ? rearDemand * (1 + (config.driftThrottleGain ?? 0.5) * rearSliding) : rearDemand;
-    // The locked rear wheels slide (handbrakeSlide = how much side grip they lose); the
-    // handbrake's own braking is part of that, not of the friction circle.
-    const slide = THREE.MathUtils.clamp(assists.handbrakeSlide, 0, 0.95) * this.handbrake;
-    const frontSide = frontCapacity * sideShare(frontDemand, frontCapacity);
-    const rearSide = rearCapacity * sideShare(rearDriveUse, rearCapacity) * (1 - slide);
-    let rearHandbrake = THREE.MathUtils.clamp(handbrakeForce, -rearCapacity, rearCapacity);
-    if (Math.abs(rearFx + rearHandbrake) > rearCapacity) rearHandbrake = Math.sign(rearHandbrake) * Math.max(0, rearCapacity - Math.abs(rearFx));
-
-    // Gravity along the grade. Standing still without the pedals the car holds (auto hold).
-    let slopeForce = -mass * gravityAcceleration * grade / Math.sqrt(1 + grade * grade);
-    if (!forwardKey && !backwardKey) slopeForce *= THREE.MathUtils.smoothstep(speed, 0.3, 1.2);
-    const longitudinal = onGround
-      ? frontFx + rearFx + rearHandbrake + resist + slopeForce
-      : -direction * (config.dragCoefficient ?? 0.42) * vx * vx;
 
     // --- steering ------------------------------------------------------------------------
     const steeringInput = (left ? 1 : 0) - (right ? 1 : 0);
@@ -514,107 +464,309 @@ export class Car {
       steeringRate * dt
     );
     const steer = this.steeringAngle;
-
-    // --- lateral: kinematic (slow) ↔ tyre model (fast) ------------------------------------
-    const kinematicYaw = THREE.MathUtils.clamp(
-      (vx * Math.tan(steer)) / wheelbase,
-      -(grip * gravity) / Math.max(speed, 1),
-      (grip * gravity) / Math.max(speed, 1)
-    );
-    const kinematicLateral = THREE.MathUtils.clamp(-vy * mass * (config.lowSpeedGrip ?? 8), -grip * mass * gravity, grip * mass * gravity);
-
-    // Tyre side force: rises with the slip angle to a peak (at peakSlip, where the initial
-    // slope equals the cornering stiffness), then eases down to slideGrip of the peak at
-    // slideSlip and stays there. A slide past the peak keeps most of the grip, so it can be
-    // held with throttle and countersteer, and grip comes back gently on the way out. The
-    // rear keeps a little more than the front: with both axles sliding, the car turns back
-    // towards where it goes (a slide without throttle ends by itself) instead of spinning.
-    const slideGripFront = config.tireSlideGripFront ?? 0.75;
-    const slideGripRear = config.tireSlideGripRear ?? 0.85;
-    const slideSlip = config.tireSlideSlip ?? 0.5;
-    const peakFront = (2 * grip * staticFront) / (config.corneringStiffnessFront ?? 98000);
-    const peakRear = rearPeakSlip;
-    const tyre = (slip, peak, capacity, slideGrip) => {
-      const x = Math.abs(slip) / peak;
-      const shape = x < 1
-        ? x * (2 - x)
-        : 1 - (1 - slideGrip) * THREE.MathUtils.smoothstep(Math.abs(slip), peak, Math.max(slideSlip, peak * 1.5));
-      return -Math.sign(slip) * capacity * shape;
-    };
-    const axleForces = (yaw) => {
-      const slipF = Math.atan2(vy + front * yaw, travel) - steer * direction;
-      const slipR = Math.atan2(vy - rear * yaw, travel);
-      return [tyre(slipF, peakFront, frontSide, slideGripFront), tyre(slipR, peakRear, rearSide, slideGripRear)];
-    };
-    const [forceFront, forceRear] = axleForces(yawRate);
-    const dynamicLateral = forceFront * Math.cos(steer) + forceRear;
-    const yawInertia = config.yawInertia ?? mass * front * rear;
-    // Integrated in a few sub-steps: the yaw ODE is stiff at high cornering stiffness.
-    let dynamicYaw = yawRate;
-    const subSteps = 4;
-    for (let index = 0; index < subSteps; index++) {
-      const [fF, fR] = axleForces(dynamicYaw);
-      dynamicYaw += ((front * fF * Math.cos(steer) - rear * fR) / yawInertia) * (dt / subSteps);
+    // Ackermann: the inner front wheel turns tighter than the outer one.
+    const tanSteer = Math.tan(steer);
+    for (const wheel of wheels) {
+      wheel.steer = wheel.front ? Math.atan2(wheelbase * tanSteer, wheelbase - wheel.side * tanSteer) : 0;
     }
+
+    // --- drive and brake torques -------------------------------------------------------------
+    const rearDrive = THREE.MathUtils.clamp(assists.driveBias ?? config.rearDriveShare ?? 0.85, 0, 1);
+    const shares = wheels.map((wheel) => (wheel.front ? 1 - rearDrive : rearDrive) / 2);
+    // Speed of the driven wheels (what the engine turns), m/s at the tread.
+    const drivenSpeed = wheels.reduce((sum, wheel, index) => sum + wheel.spin * shares[index], 0) * radius;
+    let driveTorque = 0;
+    if (this.throttle > 0) {
+      if (reversing) {
+        const reverseLimit = config.reverseSpeedLimit ?? 5.5;
+        driveTorque = -this.throttle * (config.reverseForce ?? 3500) * radius *
+          THREE.MathUtils.clamp(reverseLimit + Math.min(vx, drivenSpeed), 0, 1);
+      } else {
+        const maxSpeed = assists.speedLimit > 0
+          ? Math.min(config.maxSpeed ?? 38, assists.speedLimit / 3.6)
+          : (config.maxSpeed ?? 38);
+        const tread = Math.max(drivenSpeed, vx);
+        const force = assists.power *
+          Math.min(config.maxDriveForce ?? 7000, (config.enginePower ?? 72000) / Math.max(tread, 0.5));
+        driveTorque = this.throttle * force * radius * THREE.MathUtils.clamp((maxSpeed - tread) / 2, 0, 1);
+      }
+    }
+    const engineBraking = this.throttle < 0.05 ? (config.engineBraking ?? 450) * radius : 0;
+    const brakeTorque = this.brake * (config.brakeForce ?? 9500) * radius * assists.brakes;
+    const brakeBias = config.brakeBiasFront ?? 0.65;
+    // handbrakeSlide 0…1: from a handbrake that only slows the car to one that locks the rear.
+    const handbrakeTorque = this.handbrake * (config.handbrakeForce ?? 4500) * radius / 2 *
+      (0.4 + 1.6 * THREE.MathUtils.clamp(assists.handbrakeSlide ?? 0.7, 0, 1));
+
+    // --- suspension and tyre constants ----------------------------------------------------------
+    const subSteps = config.subSteps ?? 8;
+    const h = dt / subSteps;
+    const frequencyFront = 2 * Math.PI * (config.suspensionFrequency ?? 1.6);
+    const frequencyRear = 2 * Math.PI * (config.suspensionFrequencyRear ?? config.suspensionFrequency ?? 1.6);
+    const damping = config.suspensionDamping ?? 0.55;
+    const bumpTravel = config.suspensionTravel ?? 0.3;
+    const antiRollFront = config.antiRollFront ?? 15000;
+    const antiRollRear = config.antiRollRear ?? 6000;
+    const wheelInertia = config.wheelInertia ?? 1.1;
+    const comHeight = config.centerOfMassHeight ?? 0.45;
+    const yawInertia = config.yawInertia ?? mass * front * rear;
+    const pitchInertia = config.pitchInertia ?? mass * front * rear * 0.9;
+    const rollInertia = config.rollInertia ?? 450;
+    const lateralShape = config.tireLateralShape ?? 1.4;
+    const longitudinalShape = config.tireLongitudinalShape ?? 1.5;
+    const lateralPeak = config.tirePeakSlipAngle ?? 0.14;
+    const longitudinalPeak = config.tirePeakSlipRatio ?? 0.12;
+    const loadSensitivity = config.tireLoadSensitivity ?? 0.12;
+    const lateralRelaxation = config.tireRelaxationLateral ?? 0.35;
+    const longitudinalRelaxation = config.tireRelaxationLongitudinal ?? 0.15;
+    const rollingResistance = config.rollingResistance ?? 0.013;
+    const drag = config.dragCoefficient ?? 0.42;
+    const nominalLoad = mass * gravityAcceleration / 4;
+    // Normalized Pacejka: peak 1 at a normalized slip of 1, sin(C·π/2) of it when sliding.
+    const pacejka = (slip, shape) => Math.sin(shape * Math.atan(Math.tan(Math.PI / (2 * shape)) * slip));
+    // Each wheel is an unsprung mass between its tyre (a stiff spring on the road) and the
+    // suspension spring and damper under the body (the sprung mass).
+    const unsprungMass = config.unsprungMass ?? 35;
+    const sprungMass = mass - 4 * unsprungMass;
+    const tyreStiffness = config.tireStiffness ?? 220000;
+    const tyreDamping = config.tireDamping ?? 300;
+    const droop = config.suspensionDroop ?? 0.15;
+    for (const wheel of wheels) {
+      const load = sprungMass * gravityAcceleration * (wheel.front ? rear : front) / (2 * wheelbase);
+      const cornerMass = load / gravityAcceleration;
+      const frequency = wheel.front ? frequencyFront : frequencyRear;
+      wheel.staticLoad = load;
+      wheel.stiffness = cornerMass * frequency * frequency;
+      wheel.damping = 2 * damping * Math.sqrt(wheel.stiffness * cornerMass);
+      wheel.tyreStatic = (load + unsprungMass * gravityAcceleration) / tyreStiffness;
+    }
+    wheels.forEach((wheel, index) => {
+      if (wheel.height !== undefined) return;
+      wheel.height = surface[index] - wheel.tyreStatic;
+      wheel.heightRate = 0;
+    });
+    // Slope: gravity along the ground the wheels stand on (the body's forces are level).
+    const slopeForward = -mass * gravityAcceleration * Math.sin(this.surfacePitch);
+    const slopeLeft = mass * gravityAcceleration * Math.sin(this.surfaceRoll);
+
+    // --- integration ----------------------------------------------------------------------------
+    let velocityX = velocity.x;
+    let velocityZ = velocity.z;
+    let heave = velocity.y;
+    let rise = 0;
+    let yaw = yawRate;
+    let headingX = forwardVector.x;
+    let headingZ = forwardVector.z;
+    const abs = assists.abs ?? true;
+    let contacts = 0;
+    for (let stepIndex = 0; stepIndex < subSteps; stepIndex++) {
+      const leftX = headingZ;
+      const leftZ = -headingX;
+      const forwardSpeed = velocityX * headingX + velocityZ * headingZ;
+      const sideSpeed = velocityX * leftX + velocityZ * leftZ;
+      // Suspension: compression of each corner between the wheel and the body, which heaves,
+      // pitches (nose up +) and rolls (left up +).
+      const elapsed = stepIndex * h;
+      for (let index = 0; index < 4; index++) {
+        const wheel = wheels[index];
+        wheel.bodyHeight = position.y + rise - this.rideHeight + wheel.along * this.pitch + wheel.side * this.roll;
+        wheel.bodyRate = heave + wheel.along * this.pitchRate + wheel.side * this.rollRate;
+        wheel.compression = wheel.height + wheel.tyreStatic - wheel.bodyHeight;
+        wheel.compressionRate = wheel.heightRate - wheel.bodyRate;
+      }
+      contacts = 0;
+      let bodyLift = 0;
+      for (let index = 0; index < 4; index++) {
+        const wheel = wheels[index];
+        const spring = Math.max(0, wheel.staticLoad + wheel.stiffness * wheel.compression);
+        const partner = wheels[index ^ 1];
+        const bar = (wheel.front ? antiRollFront : antiRollRear) * (wheel.compression - partner.compression);
+        const bump = wheel.compression > bumpTravel ? wheel.stiffness * 10 * (wheel.compression - bumpTravel) : 0;
+        wheel.suspensionForce = spring + wheel.damping * wheel.compressionRate + bar + bump;
+        bodyLift += wheel.suspensionForce;
+        // The tyre carries the wheel on the road (and can leave it over a bump or a crest).
+        const road = surface[index] + surfaceRate[index] * elapsed;
+        const squash = road - wheel.height;
+        wheel.load = squash > 0 ? Math.max(0, tyreStiffness * squash + tyreDamping * (surfaceRate[index] - wheel.heightRate)) : 0;
+        if (wheel.load > 0) contacts++;
+        wheel.heightRate += ((wheel.load - wheel.suspensionForce) / unsprungMass - gravityAcceleration) * h;
+        wheel.height += wheel.heightRate * h;
+        // Fully extended, the wheel hangs from the body.
+        if (wheel.height + wheel.tyreStatic - wheel.bodyHeight < -droop) {
+          wheel.height = wheel.bodyHeight - droop - wheel.tyreStatic;
+          wheel.heightRate = Math.max(wheel.heightRate, wheel.bodyRate);
+        }
+      }
+
+      let forceForward = 0;
+      let forceLeft = 0;
+      let yawMoment = 0;
+      let pitchMoment = 0;
+      let rollMoment = 0;
+      for (let index = 0; index < 4; index++) {
+        const wheel = wheels[index];
+        const load = wheel.load;
+        pitchMoment += wheel.along * wheel.suspensionForce;
+        rollMoment += wheel.side * wheel.suspensionForce;
+        // Contact-patch velocity in the wheel's frame.
+        const patchForward = forwardSpeed - yaw * wheel.side;
+        const patchLeft = sideSpeed + yaw * wheel.along;
+        const cos = Math.cos(wheel.steer);
+        const sin = Math.sin(wheel.steer);
+        const rolling = patchForward * cos + patchLeft * sin;
+        const lateral = -patchForward * sin + patchLeft * cos;
+        const slipSpeed = wheel.spin * radius - rolling;
+        let fx = 0;
+        let fy = 0;
+        if (load > 0) {
+          // Tyre deflection relaxes over its relaxation length as the tyre rolls.
+          const roll = Math.abs(rolling);
+          wheel.lateralDeflection += (lateral - roll * wheel.lateralDeflection / lateralRelaxation) * h;
+          wheel.longitudinalDeflection += (slipSpeed - roll * wheel.longitudinalDeflection / longitudinalRelaxation) * h;
+          wheel.lateralDeflection = THREE.MathUtils.clamp(wheel.lateralDeflection, -lateralRelaxation * 4, lateralRelaxation * 4);
+          wheel.longitudinalDeflection = THREE.MathUtils.clamp(wheel.longitudinalDeflection, -longitudinalRelaxation * 1.5, longitudinalRelaxation * 1.5);
+          const slipAngle = Math.atan(wheel.lateralDeflection / lateralRelaxation);
+          const slipRatio = wheel.longitudinalDeflection / longitudinalRelaxation;
+          wheel.slipAngle = slipAngle;
+          wheel.slipRatio = slipRatio;
+          const friction = grip * THREE.MathUtils.clamp(1 - loadSensitivity * (load / nominalLoad - 1), 0.6, 1.3);
+          const peak = friction * load;
+          const sx = slipRatio / longitudinalPeak;
+          const sy = slipAngle / lateralPeak;
+          const combined = Math.hypot(sx, sy);
+          if (combined > 1e-6) {
+            fx = peak * pacejka(combined, longitudinalShape) * sx / combined;
+            fy = -peak * pacejka(combined, lateralShape) * sy / combined;
+          }
+          // At walking pace the deflection springs need damping (rolling no longer relaxes them).
+          const slow = 1 - THREE.MathUtils.smoothstep(roll, 1, 4);
+          if (slow > 0) {
+            const cornerMass = load / gravityAcceleration;
+            const stiffnessY = peak * lateralShape * Math.tan(Math.PI / (2 * lateralShape)) / lateralPeak / lateralRelaxation;
+            fy -= slow * 1.4 * Math.sqrt(stiffnessY * cornerMass) * lateral;
+            fx += slow * 0.2 * (wheelInertia / (radius * radius)) / h * slipSpeed;
+          }
+          const total = Math.hypot(fx, fy);
+          if (total > peak) {
+            fx *= peak / total;
+            fy *= peak / total;
+          }
+        } else {
+          wheel.lateralDeflection = 0;
+          wheel.longitudinalDeflection = 0;
+          wheel.slipAngle = 0;
+          wheel.slipRatio = 0;
+        }
+        wheel.forceForward = fx;
+        wheel.forceLateral = fy;
+
+        // Wheel spin: drive against the tyre's force, then the friction-like torques (brakes,
+        // rolling resistance, engine braking), which can stop the wheel but never reverse it.
+        let drive = driveTorque * shares[index];
+        if (assists.stability && drive > 0) drive *= 1 - 0.8 * THREE.MathUtils.smoothstep(wheel.slipRatio, 0.12, 0.3);
+        wheel.spin += (drive - fx * radius) / wheelInertia * h;
+        let brake = brakeTorque * (wheel.front ? brakeBias : 1 - brakeBias) / 2;
+        // ABS: a wheel slipping past the tyre's peak gets its brake released until it spins
+        // up again, so the tyres brake near their peak and still steer.
+        if (abs && brake > 0 && Math.abs(rolling) > 2) {
+          if (wheel.slipRatio < -longitudinalPeak * 1.3) wheel.absRelease = true;
+          else if (wheel.slipRatio > -longitudinalPeak * 0.8) wheel.absRelease = false;
+          if (wheel.absRelease) brake *= 0.15;
+        } else {
+          wheel.absRelease = false;
+        }
+        const friction = brake +
+          (wheel.front ? 0 : handbrakeTorque) +
+          rollingResistance * load * radius +
+          engineBraking * shares[index] * Math.min(1, Math.abs(wheel.spin * radius) / 0.5);
+        const slowdown = friction / wheelInertia * h;
+        wheel.spin = Math.abs(wheel.spin) <= slowdown ? 0 : wheel.spin - Math.sign(wheel.spin) * slowdown;
+
+        // Into the body frame.
+        const bodyForward = fx * cos - fy * sin;
+        const bodyLeft = fx * sin + fy * cos;
+        forceForward += bodyForward;
+        forceLeft += bodyLeft;
+        yawMoment += wheel.along * bodyLeft - wheel.side * bodyForward;
+      }
+      // The tyres push at the road, below the centre of mass: the body pitches and rolls.
+      pitchMoment += comHeight * forceForward;
+      rollMoment += comHeight * forceLeft;
+
+      const planar = Math.hypot(velocityX, velocityZ);
+      const accelerationForward = (forceForward + slopeForward) / mass;
+      const accelerationLeft = (forceLeft + slopeLeft) / mass;
+      velocityX += (headingX * accelerationForward + leftX * accelerationLeft - drag * planar * velocityX / mass) * h;
+      velocityZ += (headingZ * accelerationForward + leftZ * accelerationLeft - drag * planar * velocityZ / mass) * h;
+      heave += (bodyLift / sprungMass - gravityAcceleration) * h;
+      rise += heave * h;
+      yaw += (yawMoment / yawInertia) * h;
+      this.pitchRate += (pitchMoment / pitchInertia) * h;
+      this.rollRate += (rollMoment / rollInertia) * h;
+      this.pitch += this.pitchRate * h;
+      this.roll += this.rollRate * h;
+      const turn = yaw * h;
+      const cosTurn = Math.cos(turn);
+      const sinTurn = Math.sin(turn);
+      // Counter-clockwise from above (yaw positive to the left).
+      const nextX = headingX * cosTurn + headingZ * sinTurn;
+      headingZ = -headingX * sinTurn + headingZ * cosTurn;
+      headingX = nextX;
+    }
+    const onGround = contacts > 0;
 
     // Stability assist (ESP): a small slip angle is left alone; past it, the rotation beyond
     // what the steering asks for is braked back. The handbrake overrides it.
-    if (assists.stability && this.handbrake < 0.5 && Math.abs(dynamicYaw) > Math.abs(kinematicYaw) + 0.05) {
+    const kinematicYaw = THREE.MathUtils.clamp(
+      (vx * tanSteer) / wheelbase,
+      -(grip * gravity) / Math.max(speed, 1),
+      (grip * gravity) / Math.max(speed, 1)
+    );
+    if (onGround && assists.stability && this.handbrake < 0.5 && Math.abs(yaw) > Math.abs(kinematicYaw) + 0.05) {
       const strength = THREE.MathUtils.smoothstep(Math.abs(driftAngle), 0.05, 0.16);
-      dynamicYaw = THREE.MathUtils.lerp(dynamicYaw, kinematicYaw, 1 - Math.exp(-dt * 8 * strength));
+      yaw = THREE.MathUtils.lerp(yaw, kinematicYaw, 1 - Math.exp(-dt * 8 * strength));
     }
     // Spin guard (scaled with the countersteer assist): past maxDriftAngle, rotation that would
     // open the drift further is damped, so an overcooked slide does not snap into a spin.
     const guardAngle = config.maxDriftAngle ?? 0.6;
-    if (countersteer > 0 && Math.abs(driftAngle) > guardAngle && dynamicYaw * driftAngle < 0) {
+    if (onGround && countersteer > 0 && Math.abs(driftAngle) > guardAngle && yaw * driftAngle < 0) {
       const excess = THREE.MathUtils.clamp((Math.abs(driftAngle) - guardAngle) / 0.35, 0, 1);
-      dynamicYaw *= 1 - countersteer * excess * (1 - Math.exp(-dt * 10));
+      yaw *= 1 - countersteer * excess * (1 - Math.exp(-dt * 10));
     }
 
-    // Reversing and crawling use the kinematic model; the tyre model takes over from a walk.
-    // The blend follows the whole ground speed, so a car sliding sideways stays in the tyre
-    // model instead of snapping to the kinematic grip.
-    const groundSpeedFlat = Math.hypot(vx, vy);
-    const blend = vx > 0 ? THREE.MathUtils.smoothstep(groundSpeedFlat, 2.5, 5) : 0;
-    // In the air the tyres do nothing: the car keeps its spin and drifts on.
-    if (onGround) yawRate = THREE.MathUtils.lerp(kinematicYaw, dynamicYaw, blend);
-    const lateral = onGround ? THREE.MathUtils.lerp(kinematicLateral, dynamicLateral, blend) : 0;
-    // The steered front tyre's force also points backwards (−F·sinδ): cornering costs speed.
-    const corneringDrag = onGround ? -forceFront * Math.sin(steer) * blend : 0;
-    this.body.setAngvel({ x: 0, y: yawRate, z: 0 }, true);
-
+    // Hand the result to Rapier as forces (it also resolves walls), the yaw rate directly.
+    this.body.setAngvel({ x: 0, y: yaw, z: 0 }, true);
     this.body.addForce({
-      x: forwardVector.x * (longitudinal + corneringDrag) + leftVector.x * lateral,
-      y: lift,
-      z: forwardVector.z * (longitudinal + corneringDrag) + leftVector.z * lateral,
+      x: mass * (velocityX - velocity.x) / dt,
+      y: mass * ((heave - velocity.y) / dt + gravityAcceleration),
+      z: mass * (velocityZ - velocity.z) / dt,
     }, true);
 
-    // --- body motion for the visuals (roll in turns, pitch under throttle/brakes) ----------
-    const lateralAcceleration = THREE.MathUtils.clamp(vx * yawRate, -12, 12);
-    const longitudinalAcceleration = THREE.MathUtils.clamp(longitudinal / mass, -12, 12);
-    // Weight transfer for the next step lags the acceleration a little (the body pitches).
-    this.longitudinalAcceleration = THREE.MathUtils.lerp(
-      this.longitudinalAcceleration ?? 0,
-      onGround ? (frontFx + rearFx + rearHandbrake + resist) / mass : 0,
-      1 - Math.exp(-dt / 0.12)
+    // --- state for the visuals, the HUD and the next step -----------------------------------------
+    const endForward = velocityX * forwardVector.x + velocityZ * forwardVector.z;
+    const endLeft = velocityX * leftVector.x + velocityZ * leftVector.z;
+    this.slipAngle = endForward > 2.5 ? Math.atan2(endLeft, Math.max(endForward, 0.5)) : 0;
+    this.wheelspin = wheels.some((wheel, index) => shares[index] > 0 && wheel.slipRatio > 0.25);
+    this.longitudinalAcceleration = onGround ? wheels.reduce((sum, wheel) => sum + wheel.forceForward, 0) / mass : 0;
+    // The visible body leans with the ground; on top of that the suspension's own pitch and
+    // roll, scaled by the "body motion" option.
+    const motion = assists.bodyMotion ?? 1;
+    this.previousTilt ??= new THREE.Vector2();
+    this.tiltAngles ??= new THREE.Vector2();
+    this.previousTilt.copy(this.tiltAngles);
+    this.tiltAngles.set(
+      this.surfacePitch + (this.pitch - this.surfacePitch) * motion,
+      this.surfaceRoll + (-this.roll - this.surfaceRoll) * motion
     );
-    const settle = 1 - Math.exp(-dt * 7);
-    this.bodyRoll = (this.bodyRoll ?? 0) +
-      (-lateralAcceleration * (config.bodyRoll ?? 0.006) * assists.bodyMotion - (this.bodyRoll ?? 0)) * settle;
-    this.bodyPitch = (this.bodyPitch ?? 0) +
-      (longitudinalAcceleration * (config.bodyPitch ?? 0.005) * assists.bodyMotion - (this.bodyPitch ?? 0)) * settle;
-    this.slipAngle = blend > 0 ? driftAngle : 0;
-    this.rearSlip = blend > 0 ? Math.atan2(vy - rear * yawRate, travel) : 0;
-    this.wheelspin = rearDriveUse > rearCapacity;
-
-    const horizontalSpeed = Math.hypot(velocity.x, velocity.z);
-    for (const wheel of this.wheels ?? []) {
-      wheel.rotation.x -= Math.sign(vx || 1) * horizontalSpeed * dt * 2.6;
+    for (let index = 0; index < 4; index++) {
+      const node = this.wheels?.[index];
+      if (node) node.rotation.x -= wheels[index].spin * dt;
     }
     for (const steeringNode of this.steeringNodes ?? []) {
       steeringNode.rotation.y = this.steeringAngle;
     }
   }
+
 
   /** Remembers the body state before a physics step, for interpolation in `sync`. */
   savePreviousState() {
@@ -647,13 +799,15 @@ export class Car {
     this.position.lerpVectors(this.previousPosition, this.currentPosition, alpha);
     this.object.quaternion.slerpQuaternions(this.previousRotation, this.currentRotation, alpha);
     this.object.position.set(this.position.x, this.position.y - this.rideHeight, this.position.z);
-    // The physics body stays level; the visible car leans with the surface under its wheels
-    // (measured by the suspension in update), eased so single bumps do not jolt it.
-    const slopePitch = this.surfacePitch ?? 0;
-    const slopeRoll = this.surfaceRoll ?? 0;
-    this.slopePitch = THREE.MathUtils.lerp(this.slopePitch ?? slopePitch, slopePitch, 0.25);
-    this.slopeRoll = THREE.MathUtils.lerp(this.slopeRoll ?? slopeRoll, slopeRoll, 0.25);
-    this.tilt?.rotation.set((this.bodyPitch ?? 0) + this.slopePitch, 0, (this.bodyRoll ?? 0) + this.slopeRoll);
+    // The collider stays level; the visible body pitches and rolls on the simulated suspension.
+    if (this.tiltAngles && this.tilt) {
+      const previous = this.previousTilt ?? this.tiltAngles;
+      this.tilt.rotation.set(
+        THREE.MathUtils.lerp(previous.x, this.tiltAngles.x, alpha),
+        0,
+        THREE.MathUtils.lerp(previous.y, this.tiltAngles.y, alpha)
+      );
+    }
   }
 
   getTelemetry() {

@@ -218,7 +218,7 @@ const drawsFirst = (a, b) => (a.cx !== b.cx ? a.cx < b.cx : a.cz < b.cz);
 export function buildPlots(footprints, {
   isPlotArea = () => true,
   roadsNear = () => [],
-  margin = 7,
+  margin = 16,
   setback = 2,
   minArea = 35,
   maxArea = 400,

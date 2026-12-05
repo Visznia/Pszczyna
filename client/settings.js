@@ -182,9 +182,10 @@ export function createSettingsSchema(gameConfig = {}) {
         { key: "brakeStrength", label: "Siła hamulców", type: "range", min: 0.5, max: 1.5, step: 0.05, default: 1, format: times },
         { key: "steeringSpeed", label: "Szybkość skrętu kierownicy", type: "range", min: 0.5, max: 2, step: 0.05, default: 1, format: times },
         { key: "steeringReturn", label: "Samocentrowanie kierownicy", type: "range", min: 0.5, max: 2, step: 0.05, default: 1, format: times },
-        { key: "handbrakeSlide", label: "Poślizg na ręcznym", type: "range", min: 0, max: 1, step: 0.05, default: 0.7, format: percent, hint: "0% — ręczny tylko hamuje, 100% — tył traci prawie całą przyczepność." },
+        { key: "handbrakeSlide", label: "Poślizg na ręcznym", type: "range", min: 0, max: 1, step: 0.05, default: 0.7, format: percent, hint: "Siła ręcznego na tylnych kołach. 0% — tylko hamuje, od ok. 40% blokuje tył, który wtedy ślizga się bokiem." },
         { key: "countersteerAssist", label: "Asysta kontry", type: "range", min: 0, max: 1, step: 0.05, default: carConfig.countersteerAssist ?? 1, format: percent, hint: "W poślizgu przednie koła same ustawiają się w kierunku jazdy, a strzałki skręcają względem tego; chroni też przed obrotem. 0% — kontra tylko ręcznie." },
         { key: "driveBias", label: "Napęd na tył", type: "range", min: 0, max: 1, step: 0.05, default: carConfig.rearDriveShare ?? 0.85, format: percent, hint: "Udział tylnej osi w napędzie. Więcej — łatwiej o poślizg na gazie w zakręcie; 0% — napęd na przód." },
+        { key: "absAssist", label: "ABS", type: "checkbox", default: true, hint: "Przy mocnym hamowaniu koła nie blokują się: droga hamowania jest krótsza, a auto da się dalej skręcać." },
         { key: "stabilityAssist", label: "Asystent stabilności (ESP)", type: "checkbox", default: false, hint: "Pozwala na niewielki poślizg, większy hamuje i odcina część mocy; ręczny nadal pozwala na poślizg." },
         {
           key: "speedLimiter",

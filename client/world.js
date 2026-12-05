@@ -228,9 +228,9 @@ const DEFAULT_SPEED_LIMITS = {
 };
 
 /** Carriageway surface height and the grid the road field is sampled on (m). */
-const ROAD_SURFACE_Y = 0.13;
+const ROAD_SURFACE_Y = 0.10;
 // Kerb top and raised sidewalks above the carriageway (m): a low, 8 cm step.
-const KERB_HEIGHT = 0.08;
+const KERB_HEIGHT = 0.05;
 // Bridge structure (m): cornice (gzyms) beyond the deck edge and its height above the deck,
 // slab depth under the deck, railing height above the cornice, posts spacing.
 const BRIDGE = { cornice: 0.45, corniceHeight: 0.22, slab: 0.75, railing: 1.05, postSpacing: 2 };
@@ -278,7 +278,7 @@ export function wayLevel(way) {
 
 // An underpass pit: the ground along a road over a tunnel drops by more than this (m) and
 // rises back within this many metres either side of the crossing.
-const UNDERPASS_DEPTH = 0.7;
+const UNDERPASS_DEPTH = 1.0;
 const UNDERPASS_REACH = 40;
 // Tunnels up to this long (m) under ways that cross them in a pit are opened as underpasses.
 const UNDERPASS_MAX_LENGTH = 120;

@@ -233,6 +233,7 @@ function applyDriving() {
     steeringReturn: settings.get("steeringReturn"),
     handbrakeSlide: settings.get("handbrakeSlide"),
     stability: settings.get("stabilityAssist"),
+    abs: settings.get("absAssist"),
     countersteer: settings.get("countersteerAssist"),
     driveBias: settings.get("driveBias"),
     speedLimit: settings.get("speedLimiter"),
@@ -289,7 +290,7 @@ const SETTING_APPLIERS = {
   minimapRange: () => minimap.setOptions({ range: settings.get("minimapRange") }),
   minimapRotate: () => minimap.setOptions({ rotate: settings.get("minimapRotate") }),
 };
-for (const key of ["enginePower", "tireGrip", "brakeStrength", "steeringSpeed", "steeringReturn", "handbrakeSlide", "countersteerAssist", "driveBias", "stabilityAssist", "speedLimiter", "bodyMotion"]) {
+for (const key of ["enginePower", "tireGrip", "brakeStrength", "steeringSpeed", "steeringReturn", "handbrakeSlide", "countersteerAssist", "driveBias", "absAssist", "stabilityAssist", "speedLimiter", "bodyMotion"]) {
   SETTING_APPLIERS[key] = applyDriving;
 }
 for (const key of ["showHud", "showSpeedometer", "showSpeedLimit", "showFps", "showMinimap", "showLocation", "showControls", "uiScale"]) {
