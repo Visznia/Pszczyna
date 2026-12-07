@@ -100,6 +100,20 @@ Semantyka sił i masy: [Rapier — rigid bodies](https://rapier.rs/docs/user_gui
 - `Spacja` — hamulec ręczny
 - `R` — reset pojazdu
 - `Scroll` — zmiana odległości kamery
+- `E` — wysiądź z auta (po zatrzymaniu) / wsiądź (z odległości do 4 m)
+- `F` — wolna kamera i powrót
+
+Pieszo: `WASD` — chodzenie (względem kamery), `Shift` — bieg, `Spacja` — skok, mysz — rozglądanie
+(kliknij widok, aby przechwycić kursor), `Scroll` — odległość kamery.
+
+### Tryb pieszy
+
+Postać (`client/onFoot.js`) to kinematyczna kapsuła Rapiera poruszana kontrolerem postaci: ślizga
+się po ścianach budynków, płotach, balustradach i autach (jadących i zaparkowanych), ale — jak
+samochód — nie zderza się z gruntem, tylko stoi na `surfaceHeight` (teren lub pomost w zasięgu
+stopnia 0,5 m), spada z krawędzi i nie wchodzi do wody. Kamera zza ramienia jest przysuwana
+przed ściany między głową a kamerą (promień Rapiera). Wysiada się po stronie kierowcy (lewej).
+Ta sama postać i animacja co przechodnie (`client/humans.js`).
 
 Punkt startowy można zmienić w panelu „Ustawienia”: kliknij mapę, aby dopasować
 wskazanie do najbliższej jezdni, a następnie zatwierdź. Wybór jest zapamiętywany
@@ -372,9 +386,44 @@ kępki trawy.
   rzednie ku krawędzi zamiast się urywać, a wiatr przechodzi po łąkach falami. Nowe komórki
   trawy powstają w małym budżecie czasu na klatkę, więc jazda nie przycina. Żywopłoty
   (`barrier=hedge`) to rzędy krzewów.
+- **Woda** (shader `water` w `client/materialShaders.js`, `makeWaterMaterial` w `client/world.js`):
+  gładki dielektryk odbijający niebo z mapy otoczenia (Fresnel: z góry ciemna toń, pod kątem
+  lustro), fale jako suma fal sinusoidalnych z dyspersją głębokowodną (ω² = g·k), zanikające,
+  gdy są mniejsze niż kilka pikseli (bez migotania z daleka), podmuchy wiatru, kręgi od kropli
+  w deszczu i lód ze śniegiem zimą (`uSnow`). Rzeki (`waterway`) mają UV wzdłuż nurtu: fale
+  płyną z biegiem rzeki, wolniej przy brzegach, a płycizny przy brzegach są jaśniejsze.
 - **Detale OSM**: słupki (`barrier=bollard`), hydranty, szyldy sklepów z nazwą z OSM
   (tekstura generowana w workerze), ogrodzenia z siatki ze słupkami, znak D-15 przy
   przystankach i wieże zamku w Pszczynie (`historic=castle`).
+
+## Życie w świecie
+
+Wokół gracza (auto, postać albo wolna kamera) żyje miasto — wszystko w wątku głównym,
+pojawia się poza kadrem i znika w oddali (`client/life.js`, `client/wildlife.js`):
+
+- **Ruch uliczny** — auta jeżdżą po grafie dróg z OSM (`client/lifeNetwork.js`: drogi dzielone
+  w węzłach wspólnych, jednokierunkowe tylko zgodnie z kierunkiem) prawym pasem, z prędkością
+  z `maxspeed` lub klasy drogi, zwalniają przed łukami i zakrętami (krzywe Béziera na
+  skrzyżowaniach), trzymają odstęp od poprzedzającego auta, auta gracza, postaci i przechodniów,
+  ustępują drodze wyższej klasy i z prawej (zasada prawej ręki; zakleszczenie rozwiązuje się po
+  kilku sekundach). Natężenie zależy od pory dnia (szczyty rano i po południu, mało nocą).
+  Nocą i w deszczu świecą reflektory, przy hamowaniu i postoju — światła stop. Blisko gracza
+  auta mają kinematyczne kolizje.
+- **Zaparkowane auta** — przy ulicach osiedlowych, w strefach zamieszkania i na drogach
+  w zabudowie (do połowy na chodniku, poza skrzyżowaniami i wjazdami) oraz w rzędach na
+  parkingach z OSM (`landuse=parking`, poza alejkami). Rozmieszczenie jest deterministyczne;
+  miejsca kolidujące ze ścianami (budynki, płoty) są pomijane. Mają stałe kolizje.
+- **Przechodnie** — chodzą po chodnikach, ścieżkach, deptakach i poboczach ulic, przystają,
+  przechodzą przez jezdnie na skrzyżowaniach (auta się przed nimi zatrzymują) i uskakują przed
+  nadjeżdżającym autem gracza. Ubrania, karnacja, włosy i wzrost są losowe; mniej ludzi nocą
+  i w deszczu.
+- **Ptaki i kaczki** — stada ptaków krążą nad okolicą za dnia; krzyżówki (kaczory i kaczki)
+  pływają po stawach (z pominięciem wysp), a zimą, gdy stawy zamarzają, ich nie ma.
+
+Auta NPC to model `yellow-cab.glb` bez koguta, z lakierem w kolorach typowych dla polskich dróg,
+rysowane jednym `InstancedMesh` (`client/vehicles.js`); ludzie, ptaki i kaczki również.
+Gęstość ustawia się w **Ustawienia → Świat → Życie**. W konsoli: `pszczyna.life.stats()`,
+`pszczyna.wildlife.stats()`.
 
 ## Wydajność
 

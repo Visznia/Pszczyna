@@ -153,6 +153,11 @@ export function createSettingsSchema(gameConfig = {}) {
           default: "summer",
           options: [["auto", "Według daty"], ["spring", "Wiosna"], ["summer", "Lato"], ["autumn", "Jesień"], ["winter", "Zima"]],
         },
+        { heading: "Życie" },
+        { key: "trafficDensity", label: "Ruch uliczny", type: "range", min: 0, max: 2, step: 0.1, default: 1, format: percent, hint: "Auta jeżdżą po drogach z OSM z pierwszeństwem i zasadą prawej ręki; nocą jest ich mniej." },
+        { key: "parkedDensity", label: "Zaparkowane auta", type: "range", min: 0, max: 1, step: 0.05, default: 1, format: percent, hint: "Przy ulicach osiedlowych i na parkingach z OSM." },
+        { key: "pedestrianDensity", label: "Przechodnie", type: "range", min: 0, max: 2, step: 0.1, default: 1, format: percent, hint: "Na chodnikach i ścieżkach; mniej nocą i w deszczu." },
+        { key: "wildlife", label: "Ptaki i kaczki", type: "checkbox", default: true },
       ],
     },
     {

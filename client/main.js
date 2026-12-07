@@ -16,6 +16,9 @@ import { createPostprocessing } from "./postprocessing.js";
 import { bakeTreeImpostors } from "./treeImpostors.js";
 import { createGrassField } from "./grassField.js";
 import { createTreeSystem } from "./foliage.js";
+import { createLife } from "./life.js";
+import { createWaterIndex, createWildlife } from "./wildlife.js";
+import { WalkCamera, Walker } from "./onFoot.js";
 
 const app = document.querySelector("#app");
 // Relative to the page, so the game also runs from a subdirectory (GitHub Pages).
@@ -149,25 +152,88 @@ cameraController.update(10);
 const freeCamera = new FreeCamera(renderer.domElement, cameraController.camera);
 freeCamera.groundHeight = (x, z) => gameWorld.heightAt(x, z);
 const statusElement = document.querySelector("#status");
-const DRIVE_HELP = statusElement?.textContent ?? "";
-const FREE_HELP = "WASD — ruch · kliknij i ruszaj myszą — rozglądanie · Spacja/E — w górę · Q/C — w dół · Shift — szybciej · scroll — prędkość · F — jazda";
+const DRIVE_HELP = `${statusElement?.textContent ?? ""} · E — wysiądź`;
+const FREE_HELP = "WASD — ruch · kliknij i ruszaj myszą — rozglądanie · Spacja/E — w górę · Q/C — w dół · Shift — szybciej · scroll — prędkość · F — powrót";
+const WALK_HELP = "WASD — chodzenie · Shift — bieg · Spacja — skok · kliknij i ruszaj myszą — rozglądanie · scroll — odległość · E — wsiądź do auta";
+// On foot: a character that walks into walls and cars but not into water.
+const waterIndex = createWaterIndex(gameWorld);
+const walker = new Walker({ scene, physics: worldPhysics, world: gameWorld, isWater: (x, z) => waterIndex.contains(x, z) });
+const walkCamera = new WalkCamera(renderer.domElement, cameraController.camera, worldPhysics);
+walkCamera.groundHeight = (x, z) => gameWorld.heightAt(x, z);
+/** "drive", "walk" or "free"; `groundMode` is where F returns to from the free camera. */
+let mode = "drive";
+let groundMode = "drive";
 let freeMode = false;
-function setMode(mode) {
+let statusFlash = 0;
+function showHelp() {
+  if (!statusElement || statusFlash > 0) return;
+  statusElement.textContent = mode === "free" ? FREE_HELP : `${mode === "walk" ? WALK_HELP : DRIVE_HELP} · F — wolna kamera`;
+}
+function flashStatus(text) {
+  if (!statusElement) return;
+  statusElement.textContent = text;
+  statusFlash = 2.5;
+}
+function setMode(next) {
+  mode = next;
   freeMode = mode === "free";
-  cameraController.paused = freeMode;
+  cameraController.paused = mode !== "drive";
   if (freeMode) freeCamera.enable();
   else freeCamera.disable();
+  if (mode === "walk") {
+    walkCamera.enabled = true;
+  } else {
+    walkCamera.disable();
+  }
+  walker.inputEnabled = mode === "walk";
+  car.controlsEnabled = mode === "drive";
   car.keys.clear();
   document.body.classList.toggle("free-camera", freeMode);
-  if (statusElement) statusElement.textContent = freeMode ? FREE_HELP : `${DRIVE_HELP} · F — wolna kamera`;
+  document.body.classList.toggle("on-foot", mode === "walk");
+  showHelp();
 }
-setMode(startMode);
+const carForward = new THREE.Vector3();
+function carYaw() {
+  carForward.set(0, 0, -1).applyQuaternion(car.object.quaternion);
+  return Math.atan2(-carForward.x, -carForward.z);
+}
+/** Gets out on the driver's side (left in Poland) once the car has (nearly) stopped. */
+function exitCar() {
+  if (car.getTelemetry().speedKmh > 6) {
+    flashStatus("Zatrzymaj auto, aby wysiąść");
+    return;
+  }
+  const yaw = carYaw();
+  const leftX = -Math.cos(yaw);
+  const leftZ = Math.sin(yaw);
+  const position = car.position;
+  walker.enter(position.x + leftX * 1.6, position.z + leftZ * 1.6, yaw, position.y);
+  walkCamera.enable(yaw);
+  groundMode = "walk";
+  setMode("walk");
+}
+function enterCar() {
+  const position = car.position;
+  if (Math.hypot(walker.position.x - position.x, walker.position.z - position.z) > 4) {
+    flashStatus("Podejdź bliżej auta, aby wsiąść (E)");
+    return;
+  }
+  walker.leave();
+  groundMode = "drive";
+  setMode("drive");
+  // Back behind the car at once rather than flying there from the walker's camera.
+  cameraController.update(10);
+}
+setMode(startMode === "free" ? "free" : "drive");
 // Handy from DevTools: pszczyna.tileStreamer.stats(), pszczyna.car.position …
 const postprocessing = createPostprocessing({ renderer, scene, camera: cameraController.camera });
 const grassField = createGrassField(scene, gameWorld);
+// Traffic, parked cars and pedestrians; birds and ducks.
+const life = await createLife({ scene, world: gameWorld, physics: worldPhysics, camera: cameraController.camera });
+const wildlife = createWildlife({ scene, world: gameWorld });
 window.pszczyna = {
   gameWorld, tileStreamer, car, scene, renderer, environment, postprocessing, camera: cameraController.camera,
-  treeSystem, grassField,
+  treeSystem, grassField, freeCamera, life, wildlife, walker,
 };
 const spawnPicker = createSpawnPicker(app, gameWorld, car);
 const osmEditor = STATIC_BUILD ? { isOpen: () => false } : createOsmEditor(app);
@@ -289,6 +355,10 @@ const SETTING_APPLIERS = {
   units: () => hud.setUnits(settings.get("units")),
   minimapRange: () => minimap.setOptions({ range: settings.get("minimapRange") }),
   minimapRotate: () => minimap.setOptions({ rotate: settings.get("minimapRotate") }),
+  trafficDensity: () => life.setOptions({ traffic: settings.get("trafficDensity") }),
+  parkedDensity: () => life.setOptions({ parked: settings.get("parkedDensity") }),
+  pedestrianDensity: () => life.setOptions({ pedestrians: settings.get("pedestrianDensity") }),
+  wildlife: () => wildlife.setEnabled(settings.get("wildlife")),
 };
 for (const key of ["enginePower", "tireGrip", "brakeStrength", "steeringSpeed", "steeringReturn", "handbrakeSlide", "countersteerAssist", "driveBias", "absAssist", "stabilityAssist", "speedLimiter", "bodyMotion"]) {
   SETTING_APPLIERS[key] = applyDriving;
@@ -314,8 +384,11 @@ addEventListener("keydown", (event) => {
   if (event.repeat || (target instanceof HTMLElement &&
     (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)))) return;
   if (event.code === "KeyF") {
-    setMode(freeMode ? "drive" : "free");
-  } else if (event.code === "KeyC" && !freeMode) {
+    setMode(freeMode ? groundMode : "free");
+  } else if (event.code === "KeyE" && !freeMode) {
+    if (mode === "drive") exitCar();
+    else if (mode === "walk") enterCar();
+  } else if (event.code === "KeyC" && mode === "drive") {
     const modes = CAMERA_MODES;
     settings.set("cameraMode", modes[(modes.indexOf(settings.get("cameraMode")) + 1) % modes.length]);
   } else if (event.code === "KeyH") {
@@ -351,38 +424,58 @@ function animate(now = performance.now()) {
     physicsAccumulator = 0;
   } else {
     physicsAccumulator += dt;
-    // With the free camera the car stands still (the flying keys must not drive it).
-    if (freeMode) car.keys.clear();
+    // Only the driver drives (the flying or walking keys must not move the car).
+    if (mode !== "drive") car.keys.clear();
     while (physicsAccumulator >= physicsStep) {
       car.savePreviousState();
       car.update(physicsStep);
+      walker.update(physicsStep);
       worldPhysics.step();
       physicsAccumulator -= physicsStep;
     }
   }
   car.sync(physicsAccumulator / physicsStep);
+  if (walker.active) walker.draw();
   if (freeMode) freeCamera.update(dt);
+  else if (mode === "walk") walkCamera.update(dt, walker);
   else cameraController.update(dt);
-  // The world streams, shadows and grass grow around whatever is watched: the car or the camera.
-  const focus = freeMode ? cameraController.camera.position : car.position;
+  // The world streams, shadows and grass grow around whatever is watched: the car, the
+  // walker or the camera.
+  const focus = freeMode ? cameraController.camera.position : mode === "walk" ? walker.position : car.position;
   environment.update(dt, focus, cameraController.camera);
   // Every frame: refreshing every other frame made the car's shadow lag and jump behind it.
   sun.shadow.needsUpdate = true;
 
   tileStreamer.update(focus, cameraController.camera.far);
   grassField.update(focus);
-  car.setLights(Math.min(1, environment.night + (environment.weather === "clear" ? 0 : 0.25)));
+  car.setLights(mode === "drive" ? Math.min(1, environment.night + (environment.weather === "clear" ? 0 : 0.25)) : 0);
   postprocessing.setNight(environment.night);
   environmentUiTime += dt;
   if (environment.timeFlow && environmentUiTime > 0.5) {
     environmentUiTime = 0;
     settings.set("hours", Math.round(environment.hours * 4) / 4, "flow");
   }
-  minimap.update(focus, freeMode ? freeCamera.heading : car.object);
-  const telemetry = car.getTelemetry();
+  cameraController.camera.updateMatrixWorld();
+  const env = { hours: environment.hours, night: environment.night, weather: environment.weather };
+  const carVelocity = car.body.linvel();
+  const carSpeed = Math.hypot(carVelocity.x, carVelocity.z);
+  const players = [{ x: car.position.x, z: car.position.z, half: 2.3 }];
+  if (walker.active) players.push({ x: walker.position.x, z: walker.position.z, half: 0.5 });
+  life.update(dt, focus, {
+    players,
+    playerCar: carSpeed > 0.1 ? { x: car.position.x, z: car.position.z, speed: carSpeed, dirX: carVelocity.x / carSpeed, dirZ: carVelocity.z / carSpeed } : null,
+    env,
+  });
+  wildlife.update(dt, focus, env);
+  if (statusFlash > 0) {
+    statusFlash -= dt;
+    if (statusFlash <= 0) showHelp();
+  }
+  minimap.update(focus, freeMode ? freeCamera.heading : mode === "walk" ? walker.heading : car.object);
+  const telemetry = mode === "walk" ? walker.getTelemetry() : car.getTelemetry();
   hud.update(telemetry);
   const speedRatio = THREE.MathUtils.clamp(telemetry.speedKmh / 125, 0, 1);
-  const targetFieldOfView = baseFieldOfView + (freeMode ? 0 : speedRatio * speedFov);
+  const targetFieldOfView = baseFieldOfView + (mode === "drive" ? speedRatio * speedFov : 0);
   cameraController.camera.fov = THREE.MathUtils.lerp(
     cameraController.camera.fov,
     targetFieldOfView,
@@ -396,7 +489,6 @@ function animate(now = performance.now()) {
     hud.setSpeedLimit(location.speedLimit);
     locationUpdateTime = 0;
   }
-  cameraController.camera.updateMatrixWorld();
   treeSystem.update(cameraController.camera, focus, dt);
   postprocessing.render(dt);
 

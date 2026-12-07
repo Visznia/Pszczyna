@@ -1112,7 +1112,100 @@ function fence(shader) {
   `);
 }
 
-const PATCHES = { wet, ground, field, building, fence, lamp, lightPool, treeWind, treeWindDepth, crownWind, grassBlades, flowers, impostor, treeImpostor };
+/**
+ * Ponds, lakes and rivers: a glossy dielectric surface (reflections come from the sky's
+ * environment map, so Fresnel makes it mirror-like at grazing angles and see-through dark
+ * from above) with animated wave normals, sun glitter, rain rings and ice in winter.
+ * shaderParams.flow (river ribbons): uv.x is metres along the river in its flow direction
+ * and uv.y runs 0 → 1 across it, so ripples drift downstream and the banks are shallower.
+ */
+function water(shader, material) {
+  bindUniforms(shader);
+  const flow = Boolean(material?.userData?.shaderParams?.flow);
+  shader.vertexShader = "varying vec2 vPszWaterUv;\n" + replace(shader.vertexShader, "#include <begin_vertex>", "vPszWaterUv = uv;");
+  addWorldPosition(shader);
+  shader.fragmentShader = "varying vec2 vPszWaterUv;\n" + replace(shader.fragmentShader, "#include <common>", /* glsl */ `
+    // Wind waves as a sum of directional sine waves with deep-water dispersion (ω² = g·k),
+    // spread around the wind direction; returns (slope x, slope z, height). Waves shorter than
+    // a few pixels (foot = metres per pixel) fade out instead of sparkling.
+    vec3 pszWaves(vec2 p, float t, float wind, float foot) {
+      vec3 sum = vec3(0.0);
+      float angle = 0.4;
+      float wavelength = 7.0;
+      for (int i = 0; i < 9; i++) {
+        vec2 dir = vec2(cos(angle), sin(angle));
+        float k = 6.2831853 / wavelength;
+        float omega = sqrt(9.81 * k);
+        float amplitude = wavelength * 0.012 * (0.6 + 0.4 * wind) * (1.0 - smoothstep(0.08, 0.35, foot / wavelength));
+        float phase = dot(dir, p) * k - omega * t * 0.6 + float(i) * 1.7;
+        sum.xy += amplitude * k * cos(phase) * dir;
+        sum.z += amplitude * sin(phase);
+        angle += 2.39996;
+        wavelength *= 0.68;
+      }
+      return sum;
+    }
+    // Expanding rings of rain drops: one drop per 0.7 m cell at a random moment of its cycle.
+    vec2 pszRainRings(vec2 p, float t) {
+      vec2 slope = vec2(0.0);
+      for (int k = 0; k < 2; k++) {
+        vec2 q = p / 0.7 + float(k) * vec2(0.37, 0.71);
+        vec2 cell = floor(q);
+        vec2 local = fract(q) - 0.5 - (vec2(pszHash(cell), pszHash(cell + 13.1)) - 0.5) * 0.5;
+        float phase = fract(t * 0.9 + pszHash(cell + 7.7));
+        float radius = phase * 0.45;
+        float d = length(local);
+        float ring = sin((d - radius) * 70.0) * smoothstep(0.08, 0.0, abs(d - radius)) * (1.0 - phase);
+        slope += normalize(local + 1e-4) * ring;
+      }
+      return slope;
+    }
+  `, "after");
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <roughnessmap_fragment>", /* glsl */ `
+    float pszT = uTime;
+    vec2 pszP = vPszWorld.xz;
+    ${flow ? `
+    // Along the river: ripples carried downstream, slower near the banks.
+    float pszBank = 1.0 - abs(vPszWaterUv.y * 2.0 - 1.0);
+    pszP = vec2(vPszWaterUv.x - pszT * (0.35 + 0.65 * pszBank), vPszWaterUv.y * 4.0);
+    ` : "float pszBank = 1.0;"}
+    float pszWind = 0.4 + uWind;
+    float pszFoot = length(fwidth(vPszWorld.xz));
+    vec3 pszWave = pszWaves(pszP, pszT, pszWind, pszFoot);
+    // Gusts: patches of rougher and calmer water drifting across.
+    float pszGust = 0.45 + 0.9 * pszNoise(vPszWorld.xz * 0.03 + vec2(pszT * 0.05, pszT * 0.02));
+    vec2 pszSlope = pszWave.xy * pszGust;
+    float pszH0 = pszWave.z * 4.0 + 0.5;
+    // Rivers are choppier than still ponds.
+    pszSlope *= ${flow ? "1.4" : "1.0"};
+    if (uWetness > 0.05) pszSlope += pszRainRings(vPszWorld.xz, pszT) * 0.3 * uWetness * (1.0 - smoothstep(0.02, 0.08, pszFoot));
+    // Ice: ponds freeze in winter (snow cover), waves stop and snow drifts lie on top.
+    float pszIce = smoothstep(0.25, 0.7, uSnow) * ${flow ? "0.55" : "1.0"};
+    pszSlope *= 1.0 - pszIce * 0.97;
+    // Deep water is dark, a little green-brown like Silesian ponds; the shallow banks of a
+    // river show their muddy bed.
+    float pszTint = pszNoise(vPszWorld.xz * 0.04);
+    vec3 pszDeep = mix(vec3(0.028, 0.06, 0.062), vec3(0.04, 0.07, 0.05), pszTint);
+    vec3 pszShallow = vec3(0.16, 0.15, 0.1);
+    diffuseColor.rgb = mix(pszShallow, pszDeep, smoothstep(0.0, 0.45, pszBank));
+    // Wave crests catch a little scattered light.
+    diffuseColor.rgb += vec3(0.02, 0.035, 0.03) * smoothstep(0.55, 0.9, pszH0);
+    // Waves too small to draw still blur the reflection a little (more with distance).
+    roughnessFactor = 0.02 + (0.03 * pszWind + smoothstep(0.05, 1.0, pszFoot) * 0.08) * (1.0 - pszIce);
+    vec3 pszIceColor = vec3(0.62, 0.7, 0.74) * (0.85 + 0.15 * pszNoise(vPszWorld.xz * 0.8));
+    diffuseColor.rgb = mix(diffuseColor.rgb, pszIceColor, pszIce * 0.8);
+    roughnessFactor = mix(roughnessFactor, 0.22, pszIce);
+    float pszIceSnow = pszIce * pszSnowAmount(vPszWorld, 1.0);
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.9, 0.92, 0.96), pszIceSnow);
+    roughnessFactor = mix(roughnessFactor, 0.75, pszIceSnow);
+  `);
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <normal_fragment_maps>", /* glsl */ `
+    // The surface is horizontal: rebuild the normal from the wave slope in world space.
+    normal = normalize((viewMatrix * vec4(normalize(vec3(-pszSlope.x, 1.0, -pszSlope.y)), 0.0)).xyz);
+  `);
+}
+
+const PATCHES = { water, wet, ground, field, building, fence, lamp, lightPool, treeWind, treeWindDepth, crownWind, grassBlades, flowers, impostor, treeImpostor };
 
 /** Idempotently installs the shader extension named by `material.userData.shader`. */
 export function applyMaterialShader(material) {

@@ -225,7 +225,8 @@ export class Car {
         event.preventDefault();
       }
       this.keys.add(event.code);
-      if (event.code === "KeyR" && !event.repeat) this.reset();
+      // Not while walking or flying the free camera (controlsEnabled false).
+      if (event.code === "KeyR" && !event.repeat && this.controlsEnabled !== false) this.reset();
     });
     addEventListener("keyup", (event) => this.keys.delete(event.code));
     // keyup never arrives when focus leaves the window mid-press; avoid a stuck throttle.
