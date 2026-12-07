@@ -1,15 +1,22 @@
 import { loadModelParts, markTileGround } from "./world.js";
 import { createSceneDeserializer, disposeTileGroup } from "./sceneTransfer.js";
+import { tunable } from "./tuning.js";
 
-const MAX_IN_FLIGHT = 2;
-// Tile LOD: beyond this distance (to the nearest point of the tile) curbs, markings, street
-// furniture, small props, fences and lawn tufts are hidden. Hysteresis avoids flicker at the edge.
-const DETAIL_HIDE_DISTANCE = 460;
-const DETAIL_SHOW_DISTANCE = 400;
-// Second, nearer step for the finest details (detailTier "near": full kerbs, road markings,
-// plot fences). Between the two steps "far" details stand in for them (a flat kerb top).
-const NEAR_DETAIL_HIDE_DISTANCE = 230;
-const NEAR_DETAIL_SHOW_DISTANCE = 200;
+/** game.json "streaming": tile loading and tile level of detail (m). */
+const STREAMING = tunable("streaming", {
+  /** Tiles built by the worker at the same time. */
+  maxInFlight: 2,
+  // Tile LOD: beyond this distance (to the nearest point of the tile) curbs, markings, street
+  // furniture, small props, fences and lawn tufts are hidden. Hysteresis avoids flicker at the edge.
+  detailHideDistance: 460,
+  detailShowDistance: 400,
+  // Second, nearer step for the finest details (detailTier "near": full kerbs, road markings,
+  // plot fences). Between the two steps "far" details stand in for them (a flat kerb top).
+  nearDetailHideDistance: 230,
+  nearDetailShowDistance: 200,
+  /** Tiles are unloaded this many tile sizes beyond the render distance. */
+  unloadMarginTiles: 2,
+});
 
 /**
  * Loads 256 m tiles around the player from the tile worker and unloads distant ones.
@@ -122,9 +129,9 @@ export function createTileStreamer({ scene, world, physics, minimap, baseUrl, ga
     if (!entry.group) return;
     const distance = nearestDistance(key);
     const visible = entry.detailVisible ?? true;
-    const next = visible ? distance < DETAIL_HIDE_DISTANCE : distance < DETAIL_SHOW_DISTANCE;
+    const next = visible ? distance < STREAMING.detailHideDistance : distance < STREAMING.detailShowDistance;
     const nearVisible = entry.nearDetailVisible ?? true;
-    const nextNear = next && (nearVisible ? distance < NEAR_DETAIL_HIDE_DISTANCE : distance < NEAR_DETAIL_SHOW_DISTANCE);
+    const nextNear = next && (nearVisible ? distance < STREAMING.nearDetailHideDistance : distance < STREAMING.nearDetailShowDistance);
     if (next === visible && nextNear === nearVisible && entry.detailVisible !== undefined) return;
     entry.detailVisible = next;
     entry.nearDetailVisible = nextNear;
@@ -135,13 +142,13 @@ export function createTileStreamer({ scene, world, physics, minimap, baseUrl, ga
   }
 
   function pump() {
-    if (inFlight >= MAX_IN_FLIGHT) return;
+    if (inFlight >= STREAMING.maxInFlight) return;
     const candidates = [...wanted]
       .filter((key) => !loaded.has(key))
       .map((key) => known.get(key))
       .sort((a, b) => tileDistance(a) - tileDistance(b));
     for (const tile of candidates) {
-      if (inFlight >= MAX_IN_FLIGHT) break;
+      if (inFlight >= STREAMING.maxInFlight) break;
       const key = `${tile.x}_${tile.z}`;
       const id = nextId++;
       loaded.set(key, { group: null, colliders: [], loading: true });
@@ -199,7 +206,7 @@ export function createTileStreamer({ scene, world, physics, minimap, baseUrl, ga
       focus = { x: position.x, z: position.z };
       wanted.clear();
       for (const key of keysWithin(position, radius)) wanted.add(key);
-      const keep = new Set(keysWithin(position, radius + tileSize * 2));
+      const keep = new Set(keysWithin(position, radius + tileSize * STREAMING.unloadMarginTiles));
       for (const key of [...loaded.keys()]) {
         if (!keep.has(key)) unload(key);
         else {

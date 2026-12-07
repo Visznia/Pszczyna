@@ -39,8 +39,9 @@ export const CAR_COLLISION_GROUPS = (GROUP_CAR << 16) | GROUP_WALL;
 // Ground steeper than this (rise per metre) in the direction of travel stops the car like a
 // wall (an embankment, a retaining wall, the edge of a deck), as does a step higher than
 // MAX_STEP above its wheels.
-const MAX_CLIMB = 0.7;
-const MAX_STEP = 0.45;
+// game.json car.maxClimb / car.maxStep override them (read in the constructor).
+const MAX_CLIMB_DEFAULT = 0.7;
+const MAX_STEP_DEFAULT = 0.45;
 
 export class Car {
   /**
@@ -361,6 +362,8 @@ export class Car {
     this.surfaceRoll = Math.atan((frontRight + rearRight - frontLeft - rearLeft) / (4 * halfTrack));
     const gravityAcceleration = gravity * this.body.gravityScale();
     let error = ground + this.rideHeight - position.y;
+    const MAX_STEP = this.config.maxStep ?? MAX_STEP_DEFAULT;
+    const MAX_CLIMB = this.config.maxClimb ?? MAX_CLIMB_DEFAULT;
     if (error > MAX_STEP * 0.8) {
       // Sunk into the road (a step up the wall check let through): stand on it at once.
       const groundSpeed = this.lastGround === undefined ? 0 : THREE.MathUtils.clamp((ground - this.lastGround) / dt, -15, 15);

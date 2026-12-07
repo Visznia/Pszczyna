@@ -5,6 +5,7 @@ import { GTAOPass } from "three/addons/postprocessing/GTAOPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { SMAAPass } from "three/addons/postprocessing/SMAAPass.js";
+import { tunable } from "./tuning.js";
 
 /**
  * Render → GTAO (ambient occlusion) → bloom (lamps, signals, sun) → tone mapping → SMAA.
@@ -19,10 +20,23 @@ import { SMAAPass } from "three/addons/postprocessing/SMAAPass.js";
  * frequency, and on an integrated GPU the full-resolution pass cost as much as a third of the
  * frame. The final blend samples the half-size result with linear filtering.
  */
-const AO_FAR = 150;
-const AO_MIN_PIXELS = 3;
-const AO_RESOLUTION = 0.5;
+/** game.json "postprocessing": GTAO and bloom parameters (quality toggles are in the settings). */
+const POST = tunable("postprocessing", {
+  /** Far plane of the AO pass (m), the smallest object (px) it draws, and its resolution scale. */
+  aoFar: 150,
+  aoMinPixels: 3,
+  aoResolution: 0.5,
+  aoIntensity: 0.85,
+  gtao: { radius: 0.6, distanceExponent: 1.4, thickness: 1.2, scale: 1, samples: 12, distanceFallOff: 1 },
+  denoise: { lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 },
+  /** Bloom by day, the extra at night, and its threshold (lowered at night). */
+  bloom: { strength: 0.3, nightStrength: 0.2, radius: 0.55, threshold: 1, nightThresholdDrop: 0.15 },
+});
+
 export function createPostprocessing({ renderer, scene, camera }) {
+  const AO_FAR = POST.aoFar;
+  const AO_MIN_PIXELS = POST.aoMinPixels;
+  const AO_RESOLUTION = POST.aoResolution;
   const size = renderer.getDrawingBufferSize(new THREE.Vector2());
   // Stencil: the tiles' ground marks where it is drawn, so the coarse base ground skips it.
   const target = new THREE.WebGLRenderTarget(size.x, size.y, { type: THREE.HalfFloatType, stencilBuffer: true });
@@ -89,18 +103,18 @@ export function createPostprocessing({ renderer, scene, camera }) {
       }
     });
   };
-  aoPass.blendIntensity = 0.85;
-  aoPass.updateGtaoMaterial({ radius: 0.6, distanceExponent: 1.4, thickness: 1.2, scale: 1, samples: 12, distanceFallOff: 1 });
-  aoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 12 });
-  const bloomPass = new UnrealBloomPass(new THREE.Vector2(size.x, size.y), 0.38, 0.55, 1.0);
+  aoPass.blendIntensity = POST.aoIntensity;
+  aoPass.updateGtaoMaterial({ ...POST.gtao });
+  aoPass.updatePdMaterial({ ...POST.denoise });
+  const bloomPass = new UnrealBloomPass(new THREE.Vector2(size.x, size.y), POST.bloom.strength, POST.bloom.radius, POST.bloom.threshold);
   const outputPass = new OutputPass();
   const smaaPass = new SMAAPass();
   for (const pass of [renderPass, aoPass, bloomPass, outputPass, smaaPass]) composer.addPass(pass);
   let bloomScale = 1;
   let night = 0;
   const applyBloom = () => {
-    bloomPass.strength = (0.3 + night * 0.2) * bloomScale;
-    bloomPass.threshold = 1.0 - night * 0.15;
+    bloomPass.strength = (POST.bloom.strength + night * POST.bloom.nightStrength) * bloomScale;
+    bloomPass.threshold = POST.bloom.threshold - night * POST.bloom.nightThresholdDrop;
   };
 
   function resize() {

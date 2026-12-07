@@ -9,17 +9,73 @@
  * Likewise the embankment over an underpass is restored (`setFills`).
  */
 
+import { tunable } from "./tuning.js";
+
 export const FLAT_TERRAIN = createTerrain(null, null);
 
-// The 1 m patches blend into the 10 m grid over this many metres inside their border.
-const DETAIL_FEATHER = 12;
+/** game.json "terrain": blending of the elevation data under roads, decks and embankments (m). */
+const TERRAIN = tunable("terrain", {
+  // The 1 m patches blend into the 10 m grid over this many metres inside their border.
+  detailFeather: 12,
+  // A restored embankment slopes down to the ground over this many metres beside its crown.
+  fillSlope: 6,
+  // Ground lowered under a deck (cuts) eases back to the model over this many metres beside it,
+  // so a road passing beneath has no step at the deck edge.
+  cutFeather: 4,
+  // Micro-relief of natural ground (GameWorld.reliefAt): bumps laid over the terrain model away
+  // from ways. Octaves are [wavelength m, weight]; the sum peaks at ±amplitude. Within
+  // `clearance` m of a way's edge the ground stays the model and the relief grows over `fade` m.
+  // Ground layers that carry it are split to at most `step` m (paved ones never carry it). `bump` (0–1) is the strength of
+  // the finer, shading-only bumps in the ground shader; `furrows` that of field rows.
+  relief: {
+    enabled: true,
+    amplitude: 0.35,
+    octaves: [[31, 0.55], [13, 0.3], [6, 0.15]],
+    clearance: 2.5,
+    fade: 6,
+    step: 4,
+    bump: 0.5,
+    furrows: 0.6,
+    // Paved land use stays flat inside (the relief fades in outside its edge).
+    smoothAreaKinds: new Set(["parking", "plaza", "retail", "commercial", "industrial", "construction", "farmyard", "playground"]),
+  },
+});
+export const RELIEF = TERRAIN.relief;
 // Decks (and embankment fills) are looked up through a grid of this cell size (m).
 const BRIDGE_CELL = 32;
-// A restored embankment slopes down to the ground over this many metres beside its crown.
-const FILL_SLOPE = 6;
-// Ground lowered under a deck (cuts) eases back to the model over this many metres beside it,
-// so a road passing beneath has no step at the deck edge.
-const CUT_FEATHER = 4;
+
+
+function reliefHash(x, z) {
+  const value = Math.sin(x * 127.1 + z * 311.7) * 43758.5453;
+  return value - Math.floor(value);
+}
+
+function reliefNoise(x, z) {
+  const ix = Math.floor(x);
+  const iz = Math.floor(z);
+  const fx = x - ix;
+  const fz = z - iz;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uz = fz * fz * (3 - 2 * fz);
+  const a = reliefHash(ix, iz);
+  const b = reliefHash(ix + 1, iz);
+  const c = reliefHash(ix, iz + 1);
+  const d = reliefHash(ix + 1, iz + 1);
+  return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+}
+
+/** Unmasked micro-relief (m) at (x, z), in [-amplitude, amplitude]; deterministic. */
+export function groundRelief(x, z) {
+  if (!RELIEF.enabled || !(RELIEF.amplitude > 0)) return 0;
+  let sum = 0;
+  let weights = 0;
+  RELIEF.octaves.forEach(([wavelength, weight], index) => {
+    // Each octave is shifted so their lattices do not line up.
+    sum += (reliefNoise(x / wavelength + index * 17.13, z / wavelength - index * 9.71) * 2 - 1) * weight;
+    weights += weight;
+  });
+  return weights > 0 ? (sum / weights) * RELIEF.amplitude : 0;
+}
 
 function smoothstep(edge0, edge1, value) {
   const t = Math.max(0, Math.min(1, (value - edge0) / (edge1 - edge0)));
@@ -69,7 +125,7 @@ export function createTerrain(meta, samples, detailSamples = null) {
       if (x < patch.x0 || x > patch.x1 || z < patch.z0 || z > patch.z1) continue;
       const fine = gridHeight(detailSamples, patch.offset, patch.width, patch.height, (x - patch.x0) / detailCell, (z - patch.z0) / detailCell);
       const border = Math.min(x - patch.x0, patch.x1 - x, z - patch.z0, patch.z1 - z);
-      return coarse + (fine - coarse) * smoothstep(0, DETAIL_FEATHER, border);
+      return coarse + (fine - coarse) * smoothstep(0, TERRAIN.detailFeather, border);
     }
     return coarse;
   }
@@ -135,7 +191,7 @@ export function createTerrain(meta, samples, detailSamples = null) {
     fillGrid.clear();
     if (flat) return;
     for (const fill of fills) {
-      if (fill.points.length >= 2) addSegments(fillGrid, fill, fill.points, fill.halfWidth + (fill.slope ?? FILL_SLOPE));
+      if (fill.points.length >= 2) addSegments(fillGrid, fill, fill.points, fill.halfWidth + (fill.slope ?? TERRAIN.fillSlope));
     }
   }
 
@@ -146,7 +202,7 @@ export function createTerrain(meta, samples, detailSamples = null) {
       const { distance, height: crown, before } = onSegment(fill, index, x, z);
       // An approach fill begins at the bridge end: nothing of it reaches back under the deck.
       if (fill.openStart && index === 1 && before) continue;
-      const slope = fill.slope ?? FILL_SLOPE;
+      const slope = fill.slope ?? TERRAIN.fillSlope;
       if (distance > fill.halfWidth + slope || (fill.lower ? crown >= ground : crown <= ground)) continue;
       const weight = 1 - smoothstep(fill.halfWidth, fill.halfWidth + slope, distance);
       const height = ground + (crown - ground) * weight;
@@ -173,7 +229,7 @@ export function createTerrain(meta, samples, detailSamples = null) {
       const { points, heights, halfWidth, layer = 1, cuts = null } = bridge;
       if (points.length < 2) continue;
       const deck = { points, heights, cuts, layer, halfWidth, reach: halfWidth + 1, way: bridge.way ?? null };
-      addSegments(bridgeGrid, deck, points, Math.max(deck.reach, cuts ? halfWidth + CUT_FEATHER : 0));
+      addSegments(bridgeGrid, deck, points, Math.max(deck.reach, cuts ? halfWidth + TERRAIN.cutFeather : 0));
     }
   }
 
@@ -183,8 +239,8 @@ export function createTerrain(meta, samples, detailSamples = null) {
       if (!deck.cuts) continue;
       // Only abreast of the deck: beyond its end the approach road is not cut.
       const { distance, height: top, cut, abreast } = onSegment(deck, index, x, z);
-      if (!abreast || distance >= deck.halfWidth + CUT_FEATHER || top - cut >= ground) continue;
-      const weight = 1 - smoothstep(deck.halfWidth, deck.halfWidth + CUT_FEATHER, distance);
+      if (!abreast || distance >= deck.halfWidth + TERRAIN.cutFeather || top - cut >= ground) continue;
+      const weight = 1 - smoothstep(deck.halfWidth, deck.halfWidth + TERRAIN.cutFeather, distance);
       height = Math.min(height, ground + (top - cut - ground) * weight);
     }
     return height;

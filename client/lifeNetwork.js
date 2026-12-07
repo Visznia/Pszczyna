@@ -8,40 +8,51 @@
  * way between two junctions (or a junction and a dead end).
  */
 
-/** Traffic per road class: typical speed (km/h, when OSM has no maxspeed) and how busy it is. */
-export const DRIVE_CLASSES = {
-  motorway: { speed: 130, weight: 8, rank: 9 },
-  trunk: { speed: 100, weight: 7, rank: 8 },
-  primary: { speed: 70, weight: 6, rank: 7 },
-  secondary: { speed: 60, weight: 4, rank: 6 },
-  tertiary: { speed: 50, weight: 3, rank: 5 },
-  motorway_link: { speed: 60, weight: 3, rank: 8 },
-  trunk_link: { speed: 50, weight: 2.5, rank: 7 },
-  primary_link: { speed: 45, weight: 2.5, rank: 6 },
-  secondary_link: { speed: 40, weight: 2, rank: 5 },
-  tertiary_link: { speed: 35, weight: 1.5, rank: 4 },
-  unclassified: { speed: 50, weight: 1.5, rank: 3 },
-  residential: { speed: 40, weight: 1.2, rank: 2 },
-  living_street: { speed: 15, weight: 0.3, rank: 1 },
-  service: { speed: 20, weight: 0.12, rank: 0 },
-};
+import { tunable } from "./tuning.js";
 
-/** Where people walk: footpaths first, the pavements of streets, a few on tracks and cycleways. */
-export const WALK_CLASSES = {
-  pedestrian: { weight: 6, sidewalk: false },
-  footway: { weight: 3, sidewalk: false },
-  living_street: { weight: 2.5, sidewalk: false },
-  steps: { weight: 1, sidewalk: false },
-  platform: { weight: 2, sidewalk: false },
-  path: { weight: 0.8, sidewalk: false },
-  residential: { weight: 1.2, sidewalk: true },
-  tertiary: { weight: 1.2, sidewalk: true },
-  secondary: { weight: 1, sidewalk: true },
-  primary: { weight: 0.8, sidewalk: true },
-  unclassified: { weight: 0.3, sidewalk: true },
-  cycleway: { weight: 0.3, sidewalk: false },
-  track: { weight: 0.15, sidewalk: false },
-};
+/** game.json "lifeNetwork": road and walking classes used by traffic and pedestrians. */
+const NETWORK = tunable("lifeNetwork", {
+  /** Speed (km/h) for an OSM maxspeed given as a zone, and when nothing matches. */
+  maxspeedZones: { zone30: 30, urban: 50, rural: 90, living: 20, fallback: 40 },
+  /** Traffic per road class: typical speed (km/h, when OSM has no maxspeed) and how busy it is. */
+  driveClasses: {
+    motorway: { speed: 130, weight: 8, rank: 9 },
+    trunk: { speed: 100, weight: 7, rank: 8 },
+    primary: { speed: 70, weight: 6, rank: 7 },
+    secondary: { speed: 60, weight: 4, rank: 6 },
+    tertiary: { speed: 50, weight: 3, rank: 5 },
+    motorway_link: { speed: 60, weight: 3, rank: 8 },
+    trunk_link: { speed: 50, weight: 2.5, rank: 7 },
+    primary_link: { speed: 45, weight: 2.5, rank: 6 },
+    secondary_link: { speed: 40, weight: 2, rank: 5 },
+    tertiary_link: { speed: 35, weight: 1.5, rank: 4 },
+    unclassified: { speed: 50, weight: 1.5, rank: 3 },
+    residential: { speed: 40, weight: 1.2, rank: 2 },
+    living_street: { speed: 15, weight: 0.3, rank: 1 },
+    service: { speed: 20, weight: 0.12, rank: 0 },
+  },
+  /** Where people walk: footpaths first, the pavements of streets, a few on tracks and cycleways. */
+  walkClasses: {
+    pedestrian: { weight: 6, sidewalk: false },
+    footway: { weight: 3, sidewalk: false },
+    living_street: { weight: 2.5, sidewalk: false },
+    steps: { weight: 1, sidewalk: false },
+    platform: { weight: 2, sidewalk: false },
+    path: { weight: 0.8, sidewalk: false },
+    residential: { weight: 1.2, sidewalk: true },
+    tertiary: { weight: 1.2, sidewalk: true },
+    secondary: { weight: 1, sidewalk: true },
+    primary: { weight: 0.8, sidewalk: true },
+    unclassified: { weight: 0.3, sidewalk: true },
+    cycleway: { weight: 0.3, sidewalk: false },
+    track: { weight: 0.15, sidewalk: false },
+  },
+});
+
+/** Traffic per road class: typical speed (km/h, when OSM has no maxspeed) and how busy it is. */
+export const DRIVE_CLASSES = NETWORK.driveClasses;
+/** Where people walk. */
+export const WALK_CLASSES = NETWORK.walkClasses;
 
 /** km/h → m/s from an OSM maxspeed (a number, "50", "PL:urban" …) or the class default. */
 export function speedLimit(way) {
@@ -49,11 +60,12 @@ export function speedLimit(way) {
   let kmh = Number(value);
   if (!Number.isFinite(kmh) || kmh <= 0) {
     const text = String(value ?? "").toLowerCase();
-    if (text.includes("zone30") || text.includes("zone:30")) kmh = 30;
-    else if (text.includes("urban")) kmh = 50;
-    else if (text.includes("rural")) kmh = 90;
-    else if (text.includes("living")) kmh = 20;
-    else kmh = DRIVE_CLASSES[way.type]?.speed ?? 40;
+    const zones = NETWORK.maxspeedZones;
+    if (text.includes("zone30") || text.includes("zone:30")) kmh = zones.zone30;
+    else if (text.includes("urban")) kmh = zones.urban;
+    else if (text.includes("rural")) kmh = zones.rural;
+    else if (text.includes("living")) kmh = zones.living;
+    else kmh = DRIVE_CLASSES[way.type]?.speed ?? zones.fallback;
   }
   return kmh / 3.6;
 }

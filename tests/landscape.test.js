@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as THREE from "three";
 import { seasonOfDate } from "../client/environment.js";
-import { GameWorld, fieldCrop, polygonEdgeStrip, valueNoise2 } from "../client/world.js";
+import { GameWorld, edgeWarpOffset, fieldCrop, polygonEdgeStrip, valueNoise2, warpRing } from "../client/world.js";
 
 // A 100 × 40 m field, clockwise and counter-clockwise in (x, z).
 const field = [{ x: 0, z: 0 }, { x: 100, z: 0 }, { x: 100, z: 40 }, { x: 0, z: 40 }];
@@ -68,4 +68,39 @@ test("grass grows wild on field margins and meadows, not on the crop or in town 
   assert.equal(world.grassAt(10, 110), 0, "a small lawn is mown");
   assert.equal(world.grassAt(250, 50), 0, "parks are mown");
   assert.ok(world.grassAt(-500, -500) >= 0, "open ground has grass");
+});
+
+test("natural edges are warped by a position-only field: shared edges match, nothing folds", () => {
+  const ring = [{ x: 0, z: 0 }, { x: 80, z: 0 }, { x: 80, z: 60 }, { x: 0, z: 60 }];
+  assert.equal(warpRing(ring, 0), ring);
+  const warped = warpRing([...ring, ring[0]], 2.4);
+  assert.ok(warped.length > 60, "edges are subdivided");
+  let moved = 0;
+  for (const point of warped) {
+    const offset = edgeWarpOffset(point.x, point.z);
+    assert.ok(Math.abs(offset.x) <= 1 && Math.abs(offset.z) <= 1);
+    moved = Math.max(moved, Math.min(Math.abs(point.z), Math.abs(point.z - 60), Math.abs(point.x), Math.abs(point.x - 80)));
+  }
+  assert.ok(moved > 0.3 && moved <= 2.4 * Math.SQRT2, "edges wander, but not far");
+  // The same edge walked the other way (a neighbouring tile piece) gets the same points.
+  const left = warpRing([{ x: 0, z: 0 }, { x: 40, z: 0 }, { x: 40, z: 30 }], 2);
+  const right = warpRing([{ x: 40, z: 30 }, { x: 40, z: 0 }, { x: 80, z: 0 }], 2);
+  const key = (point) => `${point.x.toFixed(6)}:${point.z.toFixed(6)}`;
+  const rightKeys = new Set(right.map(key));
+  const shared = left.filter((point) => rightKeys.has(key(point)));
+  assert.ok(shared.length >= 9, "the shared edge x = 40 is warped identically");
+});
+
+test("trees keep out of ponds and streams, islands stay dry", () => {
+  const world = new GameWorld(new THREE.Scene(), {});
+  world.geoToLocal = (lon, lat) => ({ x: lon, z: lat });
+  const geo = (points) => points.map(({ x, z }) => ({ lon: x, lat: z }));
+  const box = (x, z, w, d) => [{ x, z }, { x: x + w, z }, { x: x + w, z: z + d }, { x, z: z + d }, { x, z }];
+  world.mapAreas = [{ kind: "water", points: geo(box(0, 0, 100, 100)), holes: [geo(box(40, 40, 20, 20))] }];
+  world.mapWaterways = [{ width: 4, points: geo([{ x: 200, z: 0 }, { x: 200, z: 100 }]) }];
+  assert.ok(world.isWaterAt(20, 20));
+  assert.ok(!world.isWaterAt(50, 50, 1.5), "the island is dry");
+  assert.ok(!world.isWaterAt(-20, 50, 1.5));
+  assert.ok(world.isWaterAt(-0.5, 50, 4), "the bank keeps a clearance");
+  assert.ok(world.isWaterAt(201, 50) && !world.isWaterAt(206, 50, 1.5), "streams count by their width");
 });

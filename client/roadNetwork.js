@@ -16,19 +16,28 @@
  * Pure geometry on {x, z} points, so it runs the same in the tile worker and in Node tests.
  */
 
+import { tunable } from "./tuning.js";
+
 const TAU = Math.PI * 2;
 /** Distances further than this from the carriageway are only reported as this value. */
 export const FIELD_MARGIN = 3;
 const INDEX_CELL = 16;
 const ARM_SCAN = 45;
 
+/** game.json "roadNetwork": kerb return radii (m) at junctions by road class. */
+const ROAD_NETWORK = tunable("roadNetwork", {
+  cornerRadius: {
+    motorway: 9, trunk: 9, primary: 9, secondary: 9, tertiary: 7,
+    residential: 5, unclassified: 5, road: 5, living_street: 5, construction: 5, service: 3,
+    other: 2,
+  },
+});
+
 /** Kerb return radius (m) by road class; a corner takes the smaller radius of its two roads. */
 export function cornerRadius(type) {
-  if (/^(motorway|trunk|primary|secondary)/.test(type)) return 9;
-  if (/^tertiary/.test(type)) return 7;
-  if (["residential", "unclassified", "road", "living_street", "construction"].includes(type)) return 5;
-  if (type === "service") return 3;
-  return 2;
+  const radii = ROAD_NETWORK.cornerRadius;
+  // Links (primary_link …) take the radius of their road.
+  return radii[type] ?? radii[String(type).replace(/_link$/, "")] ?? radii.other;
 }
 
 const nodeKey = (point) => `${point.lon.toFixed(7)},${point.lat.toFixed(7)}`;

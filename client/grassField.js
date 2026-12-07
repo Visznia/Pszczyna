@@ -1,12 +1,30 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { applyMaterialShader, sharedUniforms } from "./materialShaders.js";
+import { tunable } from "./tuning.js";
 
 const CELL = 8;
-// Main-thread time (ms) per frame for generating new cells; the rest waits for later frames.
-const BUILD_BUDGET_MS = 1.5;
-// Cells are generated this far beyond the radius, so they are ready before they show.
-const PREFETCH = CELL * 1.5;
+
+/** Derived from GRASS (THREE.Color). */
+let FLOWER_COLORS = [];
+let WILD_TINT = null;
+
+/** game.json "grass": GPU grass tufts and flowers around the focus. */
+const GRASS = tunable("grass", {
+  /** Radius (m) of the grass around the focus. */
+  radius: 50,
+  // Main-thread time (ms) per frame for generating new cells; the rest waits for later frames.
+  buildBudgetMs: 1.5,
+  // Cells are generated this far beyond the radius (in 8 m cells), so they are ready before they show.
+  prefetchCells: 1.5,
+  // Poppy, chamomile, cornflower, buttercup, clover.
+  flowerColors: ["#c8231a", "#f2f0e6", "#3d5cd6", "#f0cc2a", "#b06ab0"],
+  // Wild grass is paler and yellower than the mown lawn, more so when taller (RGB multiplier).
+  wildTint: [1.22, 1.12, 0.8],
+}, (grass) => {
+  FLOWER_COLORS = grass.flowerColors.map((color) => new THREE.Color(color));
+  WILD_TINT = new THREE.Color(...grass.wildTint);
+});
 
 function hash(x, z, salt) {
   let h = Math.imul(x | 0, 374761393) ^ Math.imul(z | 0, 668265263) ^ Math.imul(salt, 1442695041);
@@ -89,10 +107,7 @@ function createFlowerGeometry() {
   return merged;
 }
 
-// Poppy, chamomile, cornflower, buttercup, clover.
-const FLOWER_COLORS = [0xc8231a, 0xf2f0e6, 0x3d5cd6, 0xf0cc2a, 0xb06ab0].map((hex) => new THREE.Color(hex));
-// Wild grass is paler and yellower than the mown lawn, more so when taller.
-const WILD_TINT = new THREE.Color(1.22, 1.12, 0.8);
+
 
 /**
  * Average linear colour of the lawn albedo texture, so tufts have the colour of the ground they
@@ -124,7 +139,9 @@ function lawnAverage(texture) {
  * shader adds the ground's dry/lush patches, thins the tufts out towards the edge of the disc
  * and sways them in rolling gusts.
  */
-export function createGrassField(scene, world, { radius = 50, density = 70 } = {}) {
+export function createGrassField(scene, world, { radius = GRASS.radius, density = 70 } = {}) {
+  const PREFETCH = CELL * GRASS.prefetchCells;
+  const BUILD_BUDGET_MS = GRASS.buildBudgetMs;
   const cellRadius = Math.ceil((radius + PREFETCH) / CELL);
   const maxCells = (cellRadius * 2 + 1) ** 2;
   let tuftsPerCell = density;
@@ -193,7 +210,7 @@ export function createGrassField(scene, world, { radius = 50, density = 70 } = {
       const scale = 0.7 + hash(index, cellX + cellZ, 17) * 0.8;
       // A mown garden lawn is short and even.
       const tall = info.mown ? 0.5 + hash(index, cellX, 29) * 0.15 : 1 + wild * (1.2 + hash(index, cellX, 29) * 1.2);
-      const ground = world.heightAt?.(x, z) ?? 0;
+      const ground = world.groundHeight?.(x, z) ?? world.heightAt?.(x, z) ?? 0;
       dummy.position.set(x, ground, z);
       dummy.rotation.set(0, hash(index, cellX - cellZ, 19) * Math.PI * 2, 0);
       dummy.scale.set(scale * (1 + wild * 0.4), scale * (0.8 + hash(index, cellZ, 23) * 0.5) * tall, scale * (1 + wild * 0.4));

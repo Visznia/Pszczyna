@@ -2,6 +2,48 @@ import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { createAreaIndex, createRandom } from "./lifeNetwork.js";
 import { sharedUniforms } from "./materialShaders.js";
+import { tunable } from "./tuning.js";
+
+/** game.json "wildlife": bird flocks and ducks on ponds (m, m/s). */
+const WILDLIFE = tunable("wildlife", {
+  seed: 0xb1d5,
+  birds: {
+    capacity: 90,
+    /** Flocks by day in fair weather and in rain. */
+    flocks: 4,
+    flocksInRain: 1,
+    minFlockSize: 6,
+    flockSizeRange: 16,
+    spawnMinDistance: 120,
+    spawnDistanceRange: 280,
+    despawnDistance: 650,
+    minCircleRadius: 35,
+    circleRadiusRange: 70,
+    minAltitude: 22,
+    altitudeRange: 40,
+    /** Angular speed of circling (rad/s): minimum and random extra. */
+    minTurnSpeed: 0.12,
+    turnSpeedRange: 0.1,
+    driftSpeed: 1.5,
+  },
+  ducks: {
+    capacity: 80,
+    minPerPond: 2,
+    perPondRange: 7,
+    maleShare: 0.55,
+    /** Ponds smaller than this (m) get no ducks; larger than maxPondSize are river systems. */
+    minPondSize: 12,
+    maxPondSize: 2500,
+    pondDistance: 250,
+    bankMargin: 2,
+    speed: 0.35,
+    turnRate: 1.5,
+    minRest: 2,
+    restRange: 10,
+    /** Snow cover at which ponds count as frozen. */
+    frozenSnow: 0.35,
+  },
+});
 
 /**
  * Birds and ducks. Flocks of small dark birds (rooks, starlings) wheel over the land around
@@ -100,10 +142,12 @@ export function createWaterIndex(world) {
 }
 
 export function createWildlife({ scene, world }) {
-  const random = createRandom(0xb1d5);
+  const random = createRandom(WILDLIFE.seed);
+  const B = WILDLIFE.birds;
+  const D = WILDLIFE.ducks;
 
   // --- birds --------------------------------------------------------------------------------
-  const BIRDS = 90;
+  const BIRDS = B.capacity;
   const birdGeo = birdGeometry();
   const flap = new THREE.InstancedBufferAttribute(new Float32Array(BIRDS * 2), 2);
   birdGeo.setAttribute("aFlap", flap);
@@ -122,8 +166,8 @@ export function createWildlife({ scene, world }) {
   const flocks = [];
   function newFlock(focus) {
     const angle = random() * Math.PI * 2;
-    const distance = 120 + random() * 280;
-    const size = 6 + Math.floor(random() * 16);
+    const distance = B.spawnMinDistance + random() * B.spawnDistanceRange;
+    const size = B.minFlockSize + Math.floor(random() * B.flockSizeRange);
     const members = [];
     for (let index = 0; index < size; index++) {
       members.push({ ox: (random() - 0.5) * 22, oy: (random() - 0.5) * 6, oz: (random() - 0.5) * 22, phase: random() * 6.28, rate: 0.6 + random() * 0.8 });
@@ -131,9 +175,9 @@ export function createWildlife({ scene, world }) {
     return {
       cx: focus.x + Math.cos(angle) * distance,
       cz: focus.z + Math.sin(angle) * distance,
-      radius: 35 + random() * 70,
-      altitude: 22 + random() * 40,
-      speed: (random() < 0.5 ? -1 : 1) * (0.12 + random() * 0.1),
+      radius: B.minCircleRadius + random() * B.circleRadiusRange,
+      altitude: B.minAltitude + random() * B.altitudeRange,
+      speed: (random() < 0.5 ? -1 : 1) * (B.minTurnSpeed + random() * B.turnSpeedRange),
       angle: random() * Math.PI * 2,
       drift: random() * Math.PI * 2,
       members,
@@ -144,11 +188,11 @@ export function createWildlife({ scene, world }) {
   const water = createWaterIndex(world);
   const ponds = water.areas
     // Large enough for ducks, not the outline of a whole river system.
-    .filter((pond) => (pond.maxX - pond.minX) > 12 && (pond.maxZ - pond.minZ) > 12 && (pond.maxX - pond.minX) < 2500)
+    .filter((pond) => (pond.maxX - pond.minX) > D.minPondSize && (pond.maxZ - pond.minZ) > D.minPondSize && (pond.maxX - pond.minX) < D.maxPondSize)
     .map((pond) => ({ ...pond, ducks: null }));
   const inPond = (pond, x, z) => water.inside(pond, x, z);
 
-  const DUCKS = 80;
+  const DUCKS = D.capacity;
   const duckMeshes = [true, false].map((male) => {
     const mesh = new THREE.InstancedMesh(duckGeometry(male), new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.7 }), DUCKS);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -159,7 +203,7 @@ export function createWildlife({ scene, world }) {
     return mesh;
   });
 
-  function randomPointIn(pond, rng, margin = 2) {
+  function randomPointIn(pond, rng, margin = D.bankMargin) {
     for (let attempt = 0; attempt < 30; attempt++) {
       const x = pond.minX + rng() * (pond.maxX - pond.minX);
       const z = pond.minZ + rng() * (pond.maxZ - pond.minZ);
@@ -173,12 +217,12 @@ export function createWildlife({ scene, world }) {
 
   function populate(pond) {
     const rng = createRandom(pond.index * 2654435761);
-    const count = 2 + Math.floor(rng() * 7);
+    const count = D.minPerPond + Math.floor(rng() * D.perPondRange);
     const ducks = [];
     for (let index = 0; index < count; index++) {
       const start = randomPointIn(pond, rng);
       if (!start) break;
-      ducks.push({ ...start, male: rng() < 0.55, heading: rng() * 6.28, target: null, rest: rng() * 5, bob: rng() * 6.28 });
+      ducks.push({ ...start, male: rng() < D.maleShare, heading: rng() * 6.28, target: null, rest: rng() * 5, bob: rng() * 6.28 });
     }
     return ducks;
   }
@@ -205,18 +249,18 @@ export function createWildlife({ scene, world }) {
       const time = sharedUniforms.uTime.value;
       // Birds by day, fewer in rain; flocks far away are replaced by new ones nearby.
       const day = 1 - (env.night ?? 0);
-      const wantedFlocks = !enabled ? 0 : Math.round((env.weather === "rain" ? 1 : 4) * Math.min(1, day * 1.4));
+      const wantedFlocks = !enabled ? 0 : Math.round((env.weather === "rain" ? B.flocksInRain : B.flocks) * Math.min(1, day * 1.4));
       for (let index = flocks.length - 1; index >= 0; index--) {
         const flock = flocks[index];
-        if (Math.hypot(flock.cx - focus.x, flock.cz - focus.z) > 650 || flocks.length > wantedFlocks) flocks.splice(index, 1);
+        if (Math.hypot(flock.cx - focus.x, flock.cz - focus.z) > B.despawnDistance || flocks.length > wantedFlocks) flocks.splice(index, 1);
       }
       while (flocks.length < wantedFlocks) flocks.push(newFlock(focus));
       let birdCount = 0;
       for (const flock of flocks) {
         flock.angle += flock.speed * dt;
         flock.drift += dt * 0.02;
-        flock.cx += Math.cos(flock.drift) * dt * 1.5;
-        flock.cz += Math.sin(flock.drift) * dt * 1.5;
+        flock.cx += Math.cos(flock.drift) * dt * B.driftSpeed;
+        flock.cz += Math.sin(flock.drift) * dt * B.driftSpeed;
         const ground = world.heightAt(flock.cx, flock.cz);
         for (const member of flock.members) {
           if (birdCount >= BIRDS) break;
@@ -247,12 +291,12 @@ export function createWildlife({ scene, world }) {
         for (const pond of ponds) {
           const nearX = Math.max(pond.minX, Math.min(focus.x, pond.maxX));
           const nearZ = Math.max(pond.minZ, Math.min(focus.z, pond.maxZ));
-          const close = Math.hypot(nearX - focus.x, nearZ - focus.z) < 250;
+          const close = Math.hypot(nearX - focus.x, nearZ - focus.z) < D.pondDistance;
           if (close && !pond.ducks) pond.ducks = populate(pond);
           else if (!close) pond.ducks = null;
         }
       }
-      const frozen = sharedUniforms.uSnow.value > 0.35;
+      const frozen = sharedUniforms.uSnow.value > D.frozenSnow;
       const counts = [0, 0];
       if (enabled && !frozen) {
         for (const pond of ponds) {
@@ -266,13 +310,13 @@ export function createWildlife({ scene, world }) {
               const distance = Math.hypot(dx, dz);
               if (distance < 0.4) {
                 duck.target = null;
-                duck.rest = 2 + random() * 10;
+                duck.rest = D.minRest + random() * D.restRange;
               } else {
                 const wanted = Math.atan2(-dx, -dz);
                 let turn = wanted - duck.heading;
                 turn = Math.atan2(Math.sin(turn), Math.cos(turn));
-                duck.heading += Math.sign(turn) * Math.min(Math.abs(turn), dt * 1.5);
-                const speed = 0.35 * Math.max(0, Math.cos(turn));
+                duck.heading += Math.sign(turn) * Math.min(Math.abs(turn), dt * D.turnRate);
+                const speed = D.speed * Math.max(0, Math.cos(turn));
                 const nx = duck.x - Math.sin(duck.heading) * speed * dt;
                 const nz = duck.z - Math.cos(duck.heading) * speed * dt;
                 if (inPond(pond, nx, nz)) {

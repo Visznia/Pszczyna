@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import RAPIER from "@dimforge/rapier3d-compat";
 import { createCrowdMesh } from "./humans.js";
+import { tunable } from "./tuning.js";
 
 /**
  * Walking: the player's character after leaving the car, and the camera that follows it.
@@ -16,12 +17,33 @@ const GROUP_WALL = 0x0002;
 const GROUP_CAR = 0x0004;
 const WALKER_GROUPS = (GROUP_WALL << 16) | (GROUP_WALL | GROUP_CAR);
 const CAMERA_QUERY_GROUPS = (GROUP_CAR << 16) | GROUP_WALL;
-const RADIUS = 0.3;
-const HALF_HEIGHT = 0.55;
-const STEP = 0.5;
-const WALK_SPEED = 1.6;
-const RUN_SPEED = 5.2;
-const GRAVITY = 18;
+/** game.json "walker": the character on foot (m, m/s, m/s²) and its camera. */
+const WALKER = tunable("walker", {
+  radius: 0.3,
+  halfHeight: 0.55,
+  /** Highest step walked up without jumping. */
+  step: 0.5,
+  walkSpeed: 1.6,
+  runSpeed: 5.2,
+  jumpSpeed: 5,
+  gravity: 18,
+  groundResponse: 10,
+  airResponse: 2,
+  turnRate: 12,
+  look: { top: "#2f4f6f", bottom: "#2b2f36", skin: "#e6b894", hair: "#3b2a1d", height: 1, width: 1 },
+  camera: {
+    distance: 3.4,
+    minDistance: 1.6,
+    maxDistance: 9,
+    zoomStep: 0.4,
+    pitch: -0.15,
+    minPitch: -1.2,
+    maxPitch: 0.9,
+    sensitivity: 0.0024,
+    headHeight: 1.62,
+    shoulderOffset: 0.45,
+  },
+});
 
 const WALK_KEYS = new Set(["KeyW", "KeyA", "KeyS", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "ShiftLeft", "ShiftRight", "Space"]);
 
@@ -48,13 +70,14 @@ export class Walker {
     this.crowd = createCrowdMesh(1);
     this.crowd.mesh.visible = false;
     scene.add(this.crowd.mesh);
+    const look = WALKER.look;
     this.look = {
-      top: new THREE.Color(0x2f4f6f),
-      bottom: new THREE.Color(0x2b2f36),
-      skin: new THREE.Color(0xe6b894),
-      hair: new THREE.Color(0x3b2a1d),
-      height: 1,
-      width: 1,
+      top: new THREE.Color(look.top),
+      bottom: new THREE.Color(look.bottom),
+      skin: new THREE.Color(look.skin),
+      hair: new THREE.Color(look.hair),
+      height: look.height,
+      width: look.width,
     };
     this.controller = physics.createCharacterController(0.02);
     this.controller.setSlideEnabled(true);
@@ -78,7 +101,7 @@ export class Walker {
 
   /** Puts the character at (x, z) facing `yaw` and starts walking. */
   enter(x, z, yaw, nearY = null) {
-    const ground = this.world.surfaceHeight(x, z, nearY ?? this.world.heightAt(x, z), STEP);
+    const ground = this.world.surfaceHeight(x, z, nearY ?? this.world.heightAt(x, z), WALKER.step);
     this.position.set(x, ground, z);
     this.velocity.set(0, 0, 0);
     this.verticalSpeed = 0;
@@ -87,9 +110,9 @@ export class Walker {
     this.active = true;
     this.keys.clear();
     this.body = this.physics.createRigidBody(RAPIER.RigidBodyDesc.kinematicPositionBased()
-      .setTranslation(x, ground + HALF_HEIGHT + RADIUS, z));
+      .setTranslation(x, ground + WALKER.halfHeight + WALKER.radius, z));
     this.collider = this.physics.createCollider(
-      RAPIER.ColliderDesc.capsule(HALF_HEIGHT, RADIUS).setCollisionGroups(WALKER_GROUPS),
+      RAPIER.ColliderDesc.capsule(WALKER.halfHeight, WALKER.radius).setCollisionGroups(WALKER_GROUPS),
       this.body,
     );
     this.crowd.mesh.visible = true;
@@ -125,8 +148,9 @@ export class Walker {
       wishX /= length;
       wishZ /= length;
     }
-    const speed = running ? RUN_SPEED : WALK_SPEED;
-    const response = this.grounded ? 10 : 2;
+    const STEP = WALKER.step;
+    const speed = running ? WALKER.runSpeed : WALKER.walkSpeed;
+    const response = this.grounded ? WALKER.groundResponse : WALKER.airResponse;
     const blend = 1 - Math.exp(-dt * response);
     this.velocity.x += (wishX * speed - this.velocity.x) * blend;
     this.velocity.z += (wishZ * speed - this.velocity.z) * blend;
@@ -135,11 +159,11 @@ export class Walker {
       const wanted = Math.atan2(-wishX, -wishZ);
       let turn = wanted - this.yaw;
       turn = Math.atan2(Math.sin(turn), Math.cos(turn));
-      this.yaw += turn * (1 - Math.exp(-dt * 12));
+      this.yaw += turn * (1 - Math.exp(-dt * WALKER.turnRate));
     }
 
     if (keys.has("Space") && this.grounded) {
-      this.verticalSpeed = 5;
+      this.verticalSpeed = WALKER.jumpSpeed;
       this.grounded = false;
     }
 
@@ -168,7 +192,7 @@ export class Walker {
       nextY = ground;
       this.verticalSpeed = 0;
     } else {
-      this.verticalSpeed -= GRAVITY * dt;
+      this.verticalSpeed -= WALKER.gravity * dt;
       nextY += this.verticalSpeed * dt;
       if (nextY <= ground) {
         nextY = ground;
@@ -182,7 +206,7 @@ export class Walker {
 
     const travelled = Math.hypot(nextX - this.position.x, nextZ - this.position.z);
     this.position.set(nextX, nextY, nextZ);
-    this.body.setNextKinematicTranslation({ x: nextX, y: nextY + HALF_HEIGHT + RADIUS, z: nextZ });
+    this.body.setNextKinematicTranslation({ x: nextX, y: nextY + WALKER.halfHeight + WALKER.radius, z: nextZ });
     const horizontal = travelled / dt;
     this.phase += (travelled / (running ? 2.2 : 1.5)) * Math.PI * 2;
     const strideTarget = this.grounded ? Math.min(1.6, horizontal / (horizontal > 3 ? 3.2 : 1.35)) : 0.3;
@@ -218,11 +242,11 @@ export class WalkCamera {
     this.physics = physics;
     this.enabled = false;
     this.yaw = 0;
-    this.pitch = -0.15;
-    this.distance = 3.4;
-    this.sensitivity = 0.0024;
+    this.pitch = WALKER.camera.pitch;
+    this.distance = WALKER.camera.distance;
+    this.sensitivity = WALKER.camera.sensitivity;
     this.groundHeight = null;
-    this.current = 3.4;
+    this.current = this.distance;
     this.bindControls();
   }
 
@@ -239,17 +263,18 @@ export class WalkCamera {
     addEventListener("mousemove", (event) => {
       if (!this.enabled || (!dragging && document.pointerLockElement !== this.domElement)) return;
       this.yaw -= event.movementX * this.sensitivity;
-      this.pitch = THREE.MathUtils.clamp(this.pitch - event.movementY * this.sensitivity, -1.2, 0.9);
+      this.pitch = THREE.MathUtils.clamp(this.pitch - event.movementY * this.sensitivity, WALKER.camera.minPitch, WALKER.camera.maxPitch);
     });
     this.domElement.addEventListener("wheel", (event) => {
       if (!this.enabled) return;
-      this.distance = THREE.MathUtils.clamp(this.distance + Math.sign(event.deltaY) * 0.4, 1.6, 9);
+      const { zoomStep, minDistance, maxDistance } = WALKER.camera;
+      this.distance = THREE.MathUtils.clamp(this.distance + Math.sign(event.deltaY) * zoomStep, minDistance, maxDistance);
     }, { passive: true });
   }
 
   enable(yaw) {
     this.yaw = yaw;
-    this.pitch = -0.15;
+    this.pitch = WALKER.camera.pitch;
     this.current = this.distance;
     this.enabled = true;
   }
@@ -260,11 +285,11 @@ export class WalkCamera {
   }
 
   update(dt, walker) {
-    const head = new THREE.Vector3(walker.position.x, walker.position.y + 1.62, walker.position.z);
+    const head = new THREE.Vector3(walker.position.x, walker.position.y + WALKER.camera.headHeight, walker.position.z);
     const cosPitch = Math.cos(this.pitch);
     // Backwards from the view direction, a little to the right of the head.
     const back = new THREE.Vector3(Math.sin(this.yaw) * cosPitch, -Math.sin(this.pitch), Math.cos(this.yaw) * cosPitch);
-    const shoulder = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw)).multiplyScalar(0.45);
+    const shoulder = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw)).multiplyScalar(WALKER.camera.shoulderOffset);
     const origin = head.clone().add(shoulder);
     let reach = this.distance;
     const hit = this.physics.castRay(new RAPIER.Ray(origin, back), this.distance + 0.3, true, undefined, CAMERA_QUERY_GROUPS, walker.collider ?? undefined, walker.body ?? undefined);

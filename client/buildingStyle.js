@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { tunable } from "./tuning.js";
 
 /**
  * Looks of a building: which kind of building it reads as (house, tenement, block of flats,
@@ -33,40 +34,52 @@ export const TRIM = { white: 0, cream: 1, brown: 2, anthracite: 3, green: 4, alu
 /** Roof coverings (attribute `surface.y` on roofs). */
 export const ROOF = { tiles: 0, metal: 1, membrane: 2, gravel: 3 };
 
-const PALETTES = {
-  house: [0xf1ece0, 0xece3cf, 0xe9dcb8, 0xe6d3a3, 0xdcc9a6, 0xd8d3c8, 0xc9c2b5, 0xe3c0a4, 0xedd5b8,
-    0xcdd2b8, 0xdfc58e, 0xb9b3a8, 0xa8a39a, 0xf4f1ea],
-  tenement: [0xe8d08a, 0xd9ad64, 0xe0a58f, 0xc8d4a6, 0xcfd9d8, 0xefe2c0, 0xcf9573, 0xd3c2c8, 0xf0e9dc,
-    0xe6c79b, 0xb9c9c0, 0xd8b98a],
-  block: [0xe9e6de, 0xd9d6ce, 0xcfccc4, 0xe5dccb, 0xc4c3bd, 0xeee8d6],
-  blockAccent: [0xe3a457, 0xe8c45e, 0x9cbf86, 0x8fb2d3, 0xc98763, 0xa79fc9, 0xd77a6c, 0x7fb5ad],
-  commercial: [0xe8e6e1, 0xcfd1d0, 0xb5b8b8, 0xe3d8c6, 0x9ea4a8, 0xd9cbb3],
-  metal: [0x9ea3a3, 0xc2c4c0, 0x8f9fab, 0x8fa39a, 0xc3b9a2, 0xd9dad6, 0x7d8a96, 0xa5a08f],
-  brick: [0xa4553d, 0x934a36, 0x8a4434, 0xb0654a, 0x7d4b38, 0xc79b6a, 0x9c6048],
-  wood: [0x8c6a4b, 0x6e5139, 0x5a4636, 0x9a7a55, 0x7a3c2e, 0x4f4a42],
-  public: [0xe8dcc0, 0xe6d6a8, 0xd6d0c4, 0xefe9dc, 0xdcc29a, 0xd9c7b0],
-  shed: [0xbdb6a8, 0xa9a397, 0xcfc6b2, 0xd8cfbb, 0xc2bba9],
-  roofTiles: [0xa4553d, 0xb5603f, 0x9a4a35, 0x7e3b2e, 0x8a5a48, 0xa85c45, 0x5e4235, 0x4a3a31, 0x6b4c3b,
-    0x3f4144, 0x55595c, 0x34373a],
-  roofMetal: [0x4a4e52, 0x8b3d30, 0x4f5f4f, 0x8a8f92, 0x5b4a40, 0x3c4045],
-  roofFlat: [0x6d6d69, 0x5a5a57, 0x7d7a73, 0x4b4b4b, 0x8a857c, 0x63625d],
-  door: [0x49392e, 0x624633, 0x3e4543, 0x2f3336, 0x8a5a33, 0x3f5546, 0x7a2f2a, 0xe8e6df],
-  chimney: [0x9a5545, 0x795b50, 0xa66c52, 0x8d8a83, 0x5d5b58],
-};
-
-const TENEMENT_KINDS = new Set(["yes", "residential", "apartments", "retail", "commercial", "office", "hotel"]);
-const COMMERCIAL_KINDS = new Set(["retail", "commercial", "supermarket", "office", "kiosk", "hotel", "mall"]);
-const INDUSTRIAL_KINDS = new Set(["industrial", "warehouse", "manufacture", "factory", "hangar", "storage_tank"]);
-const PUBLIC_KINDS = new Set([
-  "school", "kindergarten", "public", "civic", "townhall", "hospital", "government", "train_station",
-  "university", "college", "transportation", "sports_centre", "sports_hall", "fire_station",
-]);
-const CHURCH_KINDS = new Set(["church", "chapel", "cathedral"]);
-const FARM_KINDS = new Set(["barn", "farm_auxiliary", "stable", "cowshed", "sty"]);
-const SHED_KINDS = new Set([
-  "garage", "garages", "shed", "carport", "hut", "outbuilding", "allotment_house", "service", "roof",
-  "construction", "ruins",
-]);
+/** game.json "buildings": wall, roof, door and chimney palettes ("#rrggbb") and the OSM building
+ * kinds read as each archetype. */
+const BUILDINGS = tunable("buildings", {
+  palettes: {
+    house: [0xf1ece0, 0xece3cf, 0xe9dcb8, 0xe6d3a3, 0xdcc9a6, 0xd8d3c8, 0xc9c2b5, 0xe3c0a4, 0xedd5b8,
+      0xcdd2b8, 0xdfc58e, 0xb9b3a8, 0xa8a39a, 0xf4f1ea],
+    tenement: [0xe8d08a, 0xd9ad64, 0xe0a58f, 0xc8d4a6, 0xcfd9d8, 0xefe2c0, 0xcf9573, 0xd3c2c8, 0xf0e9dc,
+      0xe6c79b, 0xb9c9c0, 0xd8b98a],
+    block: [0xe9e6de, 0xd9d6ce, 0xcfccc4, 0xe5dccb, 0xc4c3bd, 0xeee8d6],
+    blockAccent: [0xe3a457, 0xe8c45e, 0x9cbf86, 0x8fb2d3, 0xc98763, 0xa79fc9, 0xd77a6c, 0x7fb5ad],
+    commercial: [0xe8e6e1, 0xcfd1d0, 0xb5b8b8, 0xe3d8c6, 0x9ea4a8, 0xd9cbb3],
+    metal: [0x9ea3a3, 0xc2c4c0, 0x8f9fab, 0x8fa39a, 0xc3b9a2, 0xd9dad6, 0x7d8a96, 0xa5a08f],
+    brick: [0xa4553d, 0x934a36, 0x8a4434, 0xb0654a, 0x7d4b38, 0xc79b6a, 0x9c6048],
+    wood: [0x8c6a4b, 0x6e5139, 0x5a4636, 0x9a7a55, 0x7a3c2e, 0x4f4a42],
+    public: [0xe8dcc0, 0xe6d6a8, 0xd6d0c4, 0xefe9dc, 0xdcc29a, 0xd9c7b0],
+    shed: [0xbdb6a8, 0xa9a397, 0xcfc6b2, 0xd8cfbb, 0xc2bba9],
+    roofTiles: [0xa4553d, 0xb5603f, 0x9a4a35, 0x7e3b2e, 0x8a5a48, 0xa85c45, 0x5e4235, 0x4a3a31, 0x6b4c3b,
+      0x3f4144, 0x55595c, 0x34373a],
+    roofMetal: [0x4a4e52, 0x8b3d30, 0x4f5f4f, 0x8a8f92, 0x5b4a40, 0x3c4045],
+    roofFlat: [0x6d6d69, 0x5a5a57, 0x7d7a73, 0x4b4b4b, 0x8a857c, 0x63625d],
+    door: [0x49392e, 0x624633, 0x3e4543, 0x2f3336, 0x8a5a33, 0x3f5546, 0x7a2f2a, 0xe8e6df],
+    chimney: [0x9a5545, 0x795b50, 0xa66c52, 0x8d8a83, 0x5d5b58],
+    church: [0xf0ebe0, 0xe8dcc0, 0xe6d6a8],
+  },
+  tenementKinds: new Set(["yes", "residential", "apartments", "retail", "commercial", "office", "hotel"]),
+  commercialKinds: new Set(["retail", "commercial", "supermarket", "office", "kiosk", "hotel", "mall"]),
+  industrialKinds: new Set(["industrial", "warehouse", "manufacture", "factory", "hangar", "storage_tank"]),
+  publicKinds: new Set([
+    "school", "kindergarten", "public", "civic", "townhall", "hospital", "government", "train_station",
+    "university", "college", "transportation", "sports_centre", "sports_hall", "fire_station",
+  ]),
+  churchKinds: new Set(["church", "chapel", "cathedral"]),
+  farmKinds: new Set(["barn", "farm_auxiliary", "stable", "cowshed", "sty"]),
+  shedKinds: new Set([
+    "garage", "garages", "shed", "carport", "hut", "outbuilding", "allotment_house", "service", "roof",
+    "construction", "ruins",
+  ]),
+});
+const PALETTES = BUILDINGS.palettes;
+const TENEMENT_KINDS = BUILDINGS.tenementKinds;
+const COMMERCIAL_KINDS = BUILDINGS.commercialKinds;
+const INDUSTRIAL_KINDS = BUILDINGS.industrialKinds;
+const PUBLIC_KINDS = BUILDINGS.publicKinds;
+const CHURCH_KINDS = BUILDINGS.churchKinds;
+const FARM_KINDS = BUILDINGS.farmKinds;
+const SHED_KINDS = BUILDINGS.shedKinds;
 
 const TAGGED_WALL = { brick: WALL.brick, wood: WALL.wood, timber_framing: WALL.plaster, concrete: WALL.panel,
   metal: WALL.metal, plaster: WALL.plaster, stone: WALL.plaster, sandstone: WALL.plaster };
@@ -255,7 +268,7 @@ export function buildingStyle(building, kind, context) {
     case "church": {
       const brick = r(1) < 0.55;
       style.material = brick ? WALL.brick : WALL.plaster;
-      style.wall = brick ? wallFrom(PALETTES.brick) : wallFrom([0xf0ebe0, 0xe8dcc0, 0xe6d6a8]);
+      style.wall = brick ? wallFrom(PALETTES.brick) : wallFrom(PALETTES.church);
       style.accent = shadeColor(style.wall, 1.1, 0xf0e6d0, 0.5);
       style.ornament = 1;
       style.trim = TRIM.brown;

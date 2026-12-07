@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { sharedUniforms } from "./materialShaders.js";
+import { tunable } from "./tuning.js";
 
 /**
  * Sky, sun/moon, fog, time of day and weather.
@@ -10,22 +11,55 @@ import { sharedUniforms } from "./materialShaders.js";
  * declination); local axes are x = east, z = south.
  */
 
-const LATITUDE = THREE.MathUtils.degToRad(49.98);
-const DECLINATION = THREE.MathUtils.degToRad(16);
+/** Sky colours as THREE.Color, rebuilt from ENV.sky whenever the config is applied. */
+let SKY = null;
 
-const SKY = {
-  day: { zenith: new THREE.Color("#3a6fb0"), horizon: new THREE.Color("#cfe1ec"), ground: new THREE.Color("#5f6c55") },
-  sunset: { zenith: new THREE.Color("#3e5586"), horizon: new THREE.Color("#f0a26a"), ground: new THREE.Color("#4a4640") },
-  night: { zenith: new THREE.Color("#040915"), horizon: new THREE.Color("#18233a"), ground: new THREE.Color("#0b0e12") },
-  overcast: { zenith: new THREE.Color("#8a939b"), horizon: new THREE.Color("#b9c0c4"), ground: new THREE.Color("#5b6058") },
-};
+/** game.json "environment": sun geometry, sky colours, weather, lights, rain. */
+const ENV = tunable("environment", {
+  /** Degrees; the declination is the sun's (16° ≈ early May / August). */
+  latitude: 49.98,
+  declination: 16,
+  sky: {
+    day: { zenith: "#3a6fb0", horizon: "#cfe1ec", ground: "#5f6c55" },
+    sunset: { zenith: "#3e5586", horizon: "#f0a26a", ground: "#4a4640" },
+    night: { zenith: "#040915", horizon: "#18233a", ground: "#0b0e12" },
+    overcast: { zenith: "#8a939b", horizon: "#b9c0c4", ground: "#5b6058" },
+  },
+  /** Weather states: cloud cover, rain, fog (0–1) and wind strength. */
+  weather: {
+    clear: { overcast: 0, rain: 0, fog: 0, wind: 0.45 },
+    cloudy: { overcast: 0.75, rain: 0, fog: 0.05, wind: 0.8 },
+    rain: { overcast: 0.95, rain: 1, fog: 0.25, wind: 1.3 },
+    fog: { overcast: 0.55, rain: 0, fog: 1, wind: 0.15 },
+  },
+  /** Time constants (s) of weather changes and of surfaces getting wet / drying. */
+  weatherChangeSeconds: 6,
+  rainChangeSeconds: 3,
+  wettingSeconds: 10,
+  dryingSeconds: 45,
+  seasonChangeSeconds: 2.5,
+  /** Snow cover in full winter (0–1). */
+  winterSnow: 0.9,
+  sun: { color: "#fff1cf", intensity: 3.15 },
+  moonIntensity: 0.5,
+  hemisphere: { sky: "#e7f1f7", ground: "#5d684f", intensity: 0.65 },
+  shadow: { bias: -0.00008, normalBias: 0.12, extent: 45, far: 700, lightDistance: 300 },
+  /** Dawn mist: hour of the peak and its width (h). */
+  mist: { hour: 5.8, width: 1.4 },
+  /** Fog never ends closer than this (m). */
+  minFogDistance: 120,
+  skyCubeSize: 256,
+  /** Seconds between sky re-renders while it changes, and its greatest age. */
+  skyRefreshSeconds: 0.5,
+  skyMaxAgeSeconds: 8,
+  rain: { drops: 7000, color: "#c8d2da", opacity: 0.38, nightDimming: 0.18 },
+}, (env) => {
+  SKY = Object.fromEntries(Object.entries(env.sky).map(([name, colors]) => [
+    name, Object.fromEntries(Object.entries(colors).map(([key, color]) => [key, new THREE.Color(color)])),
+  ]));
+});
 
-export const WEATHER = {
-  clear: { overcast: 0, rain: 0, fog: 0, wind: 0.45 },
-  cloudy: { overcast: 0.75, rain: 0, fog: 0.05, wind: 0.8 },
-  rain: { overcast: 0.95, rain: 1, fog: 0.25, wind: 1.3 },
-  fog: { overcast: 0.55, rain: 0, fog: 1, wind: 0.15 },
-};
+export const WEATHER = ENV.weather;
 
 const skyVertex = /* glsl */ `
   varying vec3 vDirection;
@@ -130,6 +164,8 @@ const rainFragment = /* glsl */ `
 
 /** Unit vector to the sun for a time of day in hours (local solar time). */
 export function sunDirection(hours, target = new THREE.Vector3()) {
+  const LATITUDE = THREE.MathUtils.degToRad(ENV.latitude);
+  const DECLINATION = THREE.MathUtils.degToRad(ENV.declination);
   const hourAngle = ((hours - 12) / 12) * Math.PI;
   const east = -Math.cos(DECLINATION) * Math.sin(hourAngle);
   const north = Math.cos(LATITUDE) * Math.sin(DECLINATION) - Math.sin(LATITUDE) * Math.cos(DECLINATION) * Math.cos(hourAngle);
@@ -161,21 +197,21 @@ export function createEnvironment({ renderer, scene, config = {} }) {
   };
 
   // --- lights -------------------------------------------------------------------------
-  const keyLight = new THREE.DirectionalLight(0xfff1cf, 3.15);
+  const keyLight = new THREE.DirectionalLight(ENV.sun.color, ENV.sun.intensity);
   keyLight.castShadow = true;
   keyLight.shadow.mapSize.set(2048, 2048);
-  keyLight.shadow.bias = -0.00008;
-  keyLight.shadow.normalBias = 0.12;
+  keyLight.shadow.bias = ENV.shadow.bias;
+  keyLight.shadow.normalBias = ENV.shadow.normalBias;
   keyLight.shadow.radius = 3;
   keyLight.shadow.blurSamples = 8;
   keyLight.shadow.autoUpdate = false;
-  let shadowExtent = 45;
+  let shadowExtent = ENV.shadow.extent;
   Object.assign(keyLight.shadow.camera, {
-    left: -shadowExtent, right: shadowExtent, top: shadowExtent, bottom: -shadowExtent, near: 1, far: 700,
+    left: -shadowExtent, right: shadowExtent, top: shadowExtent, bottom: -shadowExtent, near: 1, far: ENV.shadow.far,
   });
   keyLight.shadow.camera.updateProjectionMatrix();
   scene.add(keyLight, keyLight.target);
-  const hemisphere = new THREE.HemisphereLight(0xe7f1f7, 0x5d684f, 0.65);
+  const hemisphere = new THREE.HemisphereLight(ENV.hemisphere.sky, ENV.hemisphere.ground, ENV.hemisphere.intensity);
   scene.add(hemisphere);
 
   // --- sky cube + PMREM -------------------------------------------------------------------
@@ -200,15 +236,15 @@ export function createEnvironment({ renderer, scene, config = {} }) {
       depthWrite: false,
     })
   ));
-  const cubeTarget = new THREE.WebGLCubeRenderTarget(256, { type: THREE.HalfFloatType, generateMipmaps: false });
+  const cubeTarget = new THREE.WebGLCubeRenderTarget(ENV.skyCubeSize, { type: THREE.HalfFloatType, generateMipmaps: false });
   const cubeCamera = new THREE.CubeCamera(0.1, 100, cubeTarget);
   const pmrem = new THREE.PMREMGenerator(renderer);
   let environmentTarget = null;
   scene.background = cubeTarget.texture;
-  scene.fog = new THREE.Fog(0xcfe1ec, 1000, 2500);
+  scene.fog = new THREE.Fog(ENV.sky.day.horizon, 1000, 2500);
 
   // --- rain -----------------------------------------------------------------------------------
-  const dropCount = 7000;
+  const dropCount = ENV.rain.drops;
   const rainPositions = new Float32Array(dropCount * 6);
   const rainEnds = new Float32Array(dropCount * 2);
   for (let drop = 0; drop < dropCount; drop++) {
@@ -226,7 +262,7 @@ export function createEnvironment({ renderer, scene, config = {} }) {
     uCenter: { value: new THREE.Vector3() },
     uWindDrift: { value: new THREE.Vector2(0.15, 0.05) },
     uOpacity: { value: 0 },
-    uColor: { value: new THREE.Color(0xc8d2da) },
+    uColor: { value: new THREE.Color(ENV.rain.color) },
   };
   const rain = new THREE.LineSegments(rainGeometry, new THREE.ShaderMaterial({
     uniforms: rainUniforms,
@@ -273,7 +309,7 @@ export function createEnvironment({ renderer, scene, config = {} }) {
     sunColor.setRGB(1, 0.62 + dayAmount * 0.33, 0.38 + dayAmount * 0.5);
 
     // Dawn mist: strongest around 6:00, gone by 9:30, suppressed by rain.
-    const mistTime = Math.exp(-(((state.hours - 5.8) / 1.4) ** 2));
+    const mistTime = Math.exp(-(((state.hours - ENV.mist.hour) / ENV.mist.width) ** 2));
     state.mist = mistTime * (1 - weather.rain) * (state.morningMist ? 1 : 0);
     const fogAmount = Math.min(1, weather.fog + state.mist);
 
@@ -282,11 +318,11 @@ export function createEnvironment({ renderer, scene, config = {} }) {
     const light = 1 - weather.overcast * 0.72;
     if (elevation > -0.05) {
       keyLight.color.copy(sunColor);
-      keyLight.intensity = 3.15 * sunUp * light;
+      keyLight.intensity = ENV.sun.intensity * sunUp * light;
       keyLight.userData.direction = sun.clone();
     } else {
       keyLight.color.setRGB(0.62, 0.72, 1);
-      keyLight.intensity = 0.5 * (1 - weather.overcast * 0.8);
+      keyLight.intensity = ENV.moonIntensity * (1 - weather.overcast * 0.8);
       keyLight.userData.direction = sun.clone().negate();
     }
     keyLight.shadow.intensity = 0.25 + 0.75 * (1 - weather.overcast);
@@ -297,7 +333,7 @@ export function createEnvironment({ renderer, scene, config = {} }) {
 
     const fogColor = scene.fog.color.copy(horizon);
     fogColor.lerp(tmp.setRGB(0.74, 0.77, 0.79).multiplyScalar(THREE.MathUtils.lerp(0.15, 1, dayAmount)), fogAmount * 0.7);
-    const far = Math.max(120, state.renderDistance * (1 - fogAmount * 0.9));
+    const far = Math.max(ENV.minFogDistance, state.renderDistance * (1 - fogAmount * 0.9));
     scene.fog.far = far;
     scene.fog.near = Math.min(far * state.fogStartRatio * (1 - fogAmount * 0.85), far - 1);
 
@@ -325,16 +361,16 @@ export function createEnvironment({ renderer, scene, config = {} }) {
 
   function easeWeather(dt) {
     const target = WEATHER[state.weather];
-    const rate = 1 - Math.exp(-dt / 6);
+    const rate = 1 - Math.exp(-dt / ENV.weatherChangeSeconds);
     for (const key of ["overcast", "fog", "wind"]) {
       state.current[key] += (target[key] - state.current[key]) * rate;
     }
-    state.current.rain += (target.rain - state.current.rain) * (1 - Math.exp(-dt / 3));
+    state.current.rain += (target.rain - state.current.rain) * (1 - Math.exp(-dt / ENV.rainChangeSeconds));
     // Surfaces get wet quickly and dry slowly.
     const wet = sharedUniforms.uWetness;
     const wetTarget = target.rain;
-    wet.value += (wetTarget - wet.value) * (1 - Math.exp(-dt / (wetTarget > wet.value ? 10 : 45)));
-    easeSeason(1 - Math.exp(-dt / 2.5));
+    wet.value += (wetTarget - wet.value) * (1 - Math.exp(-dt / (wetTarget > wet.value ? ENV.wettingSeconds : ENV.dryingSeconds)));
+    easeSeason(1 - Math.exp(-dt / ENV.seasonChangeSeconds));
   }
 
   /** Moves the season weights (and snow cover) towards the chosen season; `rate` 1 jumps. */
@@ -350,7 +386,7 @@ export function createEnvironment({ renderer, scene, config = {} }) {
       weights.w + (target[3] - weights.w) * rate,
     );
     const snow = sharedUniforms.uSnow;
-    snow.value += (weights.w * 0.9 - snow.value) * rate;
+    snow.value += (weights.w * ENV.winterSnow - snow.value) * rate;
   }
 
   return {
@@ -421,7 +457,7 @@ export function createEnvironment({ renderer, scene, config = {} }) {
 
       skyTimer += dt;
       const changed = Math.abs(state.hours - lastSkyHours) > 0.02 || Math.abs(state.current.overcast - lastSkyOvercast) > 0.02;
-      if (skyDirty || (skyTimer > 0.5 && changed) || skyTimer > 8) {
+      if (skyDirty || (skyTimer > ENV.skyRefreshSeconds && changed) || skyTimer > ENV.skyMaxAgeSeconds) {
         skyTimer = 0;
         renderSky();
       }
@@ -433,13 +469,14 @@ export function createEnvironment({ renderer, scene, config = {} }) {
       const centerZ = Math.round(focus.z / texel) * texel;
       keyLight.target.position.set(centerX, focus.y, centerZ);
       const lift = Math.max(direction.y, 0.12);
-      keyLight.position.set(centerX + direction.x * 300, focus.y + lift * 300, centerZ + direction.z * 300);
+      const reach = ENV.shadow.lightDistance;
+      keyLight.position.set(centerX + direction.x * reach, focus.y + lift * reach, centerZ + direction.z * reach);
       keyLight.target.updateMatrixWorld();
       keyLight.updateMatrixWorld();
 
       const rainAmount = state.current.rain;
       rain.visible = rainAmount > 0.02;
-      rainUniforms.uOpacity.value = rainAmount * (0.38 - state.night * 0.18);
+      rainUniforms.uOpacity.value = rainAmount * (ENV.rain.opacity - state.night * ENV.rain.nightDimming);
       rainUniforms.uCenter.value.copy(camera.position);
       rainUniforms.uWindDrift.value.set(0.12 * state.current.wind, 0.05 * state.current.wind);
     },

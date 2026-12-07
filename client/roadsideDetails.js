@@ -6,7 +6,13 @@
  * Pure geometry on {x, z} points, so it runs the same in the tile worker and in Node tests.
  */
 
-const MAJOR_TYPES = new Set(["motorway", "trunk", "primary", "secondary", "tertiary"]);
+import { tunable } from "./tuning.js";
+
+/** game.json "roadside": road classes whose one-way carriageways may form a dual carriageway (guard rails). */
+const ROADSIDE = tunable("roadside", {
+  dualCarriagewayTypes: new Set(["motorway", "trunk", "primary", "secondary", "tertiary"]),
+});
+const MAJOR_TYPES = ROADSIDE.dualCarriagewayTypes;
 
 function normalize(x, z) {
   const length = Math.hypot(x, z);

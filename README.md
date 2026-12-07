@@ -29,9 +29,30 @@ Settings → Pages → Source: „GitHub Actions”. Wersja statyczna nie ma edy
 
 ## Konfiguracja
 
-Masa pojazdu, moc, limity prędkości, tłumienie, skręt i ustawienia kamery oraz minimapy
-są przechowywane w `public/config/game.json`. Po zmianie pliku uruchom ponownie budowę
-`npm.cmd run build`.
+Niemal wszystkie liczby i listy sterujące grą są w `public/config/game.json`. Gra czyta
+plik przy starcie (w buildzie: `dist/config/game.json`, więc wystarczy przeładować stronę;
+po zmianie pliku w `public/` uruchom ponownie `npm.cmd run build`). Sekcje:
+
+| Sekcja | Co ustawia |
+| --- | --- |
+| `car` | model jazdy, zawieszenie, opony, wymiary; `maxClimb`/`maxStep` — najbardziej strome podjazdy i najwyższe stopnie, które auto pokona |
+| `camera`, `freeCamera`, `walker` | kamera pościgowa (odległości, widok z maski, `speedFov`), wolna kamera, chodzenie (prędkości, skok, grawitacja, wygląd postaci, kamera) |
+| `gameplay` | pętla fizyki (`physicsRate`, `gravity`), wsiadanie/wysiadanie, poszerzanie widoku z prędkością |
+| `graphics` | zasięg, presety jakości, godzina startu, poranna mgła |
+| `environment` | szerokość geograficzna i deklinacja słońca, kolory nieba, stany pogody, światła, cienie, deszcz |
+| `postprocessing`, `streaming`, `foliage`, `grass` | GTAO i bloom, wczytywanie kafelków i odległości LOD, drzewa, trawa i kwiaty |
+| `minimap` | zasięg, rozmiar strzałki, `style` — kolory i rodzaje dróg na minimapie |
+| `settings` | domyślne wartości (i opcjonalnie `min`, `max`, `step`, `options`) dowolnej opcji z panelu „Ustawienia”, np. `"trafficDensity": { "default": 0.5 }` |
+| `life`, `lifeNetwork`, `vehicles`, `humans`, `wildlife` | ruch uliczny, parkowanie, przechodnie, natężenie w ciągu doby, klasy dróg i chodników, lakiery aut, ubrania ludzi, ptaki i kaczki |
+| `world`, `buildings` | style i kolory dróg i terenów, tekstury użytków (`areaTextures`), przypisanie typów OSM, mosty, przejścia pod drogą, rowy, płoty i ogrody, palety budynków |
+| `terrain`, `roadNetwork`, `roadside` | wygładzanie terenu przy nasypach, mikrorzeźba gruntu (`terrain.relief`), promienie łuków krawężników, typy dróg z barierami |
+
+Kolory zapisuje się jako `"#rrggbb"`, zbiory typów OSM jako listy. Klucze pominięte w pliku
+przyjmują wartości z kodu, więc wystarczy podać tylko to, co się zmienia. Stałe są zebrane w
+`client/tuning.js` (`tunable(...)`); ten sam `game.json` stosuje wątek główny i worker kafelków,
+więc kafelki zawsze do siebie pasują. Po dodaniu nowej stałej w kodzie `npm.cmd run sync-config`
+dopisuje do `game.json` brakujące klucze z wartościami domyślnymi (istniejących nie zmienia), a
+test `tests/config.test.js` pilnuje, by niczego nie brakowało.
 Punkty POI można przypisywać do modeli GLB przez sekcję `poiModels`. Klucz to dokładny
 typ eksportowany przez dane świata (np. `amenity:fountain`), a wartość to ścieżka
 względem katalogu projektu:
@@ -208,7 +229,42 @@ Detale generowane (`client/roadsideDetails.js`):
   wojewódzkie, powiatowe i gminne poza zabudową mają co 50 m słupki prowadzące U-1a
   (z czerwonym odblaskiem po prawej, białymi po lewej stronie).
 - **Lasy i stawy** — na skraju lasu rosną niższe, młodsze drzewa, a w głębi większych lasów
-  zdarzają się trawiaste polany; stawy i zbiorniki mają błotnisty brzeg.
+  zdarzają się trawiaste polany; stawy i zbiorniki mają błotnisty brzeg. Żadne drzewo nie rośnie
+  w wodzie: drzewa z OSM muszą stać na suchym lądzie, a generowane (las nad stawem, parki,
+  ogrody) trzymają się `world.treeWaterClearance` (1,5 m) od stawów i koryt rzek.
+- **Naturalne granice** — krawędzie lasów, łąk, mokradeł, wód, sadów i parków nie biegną prosto
+  wzdłuż odcinków OSM, tylko falują (`world.areaEdgeWarp`, do ~2,4 m dla lasu): kontur jest
+  dzielony co ~3,5 m i przesuwany gładkim polem szumu (`edgeWarpOffset`) zależnym tylko od
+  położenia, więc wspólne krawędzie kawałków z sąsiednich kafli pasują do siebie, a kontur się
+  nie przecina. Małe wielokąty (poniżej ~30 m) falują słabiej. Błotnisty brzeg, trawa (`grassAt`)
+  i test wody idą za konturem po deformacji. Pola i zabudowa zostają proste.
+- **Postrzępione przejścia** — las, łąka, mokradło, park, sad, cmentarz, ogródki działkowe,
+  tereny rekreacyjne, podwórza gospodarskie i budowy mają wokół konturu (i do środka dziur, np.
+  polan) pas `world.areaEdgeFringe` (1,5–3,5 m) z atrybutem `fringe` (0 na krawędzi → 1 na
+  zewnątrz). Shadery `ground` i `wet` (`addFringe`) odrzucają w nim fragmenty według szumu
+  kęp (`groundLook.fringeClump`, ~2,6 m), więc teren „rozłazi się" plamami w sąsiada zamiast
+  kończyć się linią. Działa przez `discard`, bez przezroczystości, więc stała kolejność
+  warstw (`GROUND_ORDER`) zostaje: widać tylko plamy terenu wyżej w kolejności.
+- **Zróżnicowanie ziemi** — shader `ground` (teren kafla, trawniki, las, łąki) i kępy trawy
+  mają wspólny dryf barwy w skali 150–400 m (`pszGroundMacroTint`: przesuszone, żółtawe
+  połacie obok wilgotnych, ciemnozielonych, miejscami chłodniejszy odcień) oraz plamy
+  odsłoniętej ziemi (5–15 m), częstsze na suchych połaciach. Siłę ustawia `groundLook`
+  (`macroVariation`, `bareEarth`) przez uniform `uGroundLook`.
+- **Trzciny i krzewy** (`wildPlants.js`, tylko kafle w szczegółach) — trzciny w kępach wzdłuż
+  rysowanego brzegu stawów (od brzegu do ~1,8 m w wodę), wzdłuż obu brzegów rzek i rowów oraz
+  na mokradłach; część kęp ma kolby pałki. Krzewy: okrajek tuż za krawędzią lasu (tam, gdzie
+  rośnie trawa, nie na drogach ani uprawach), mniejszy podszyt w lesie do 14 m od skraju,
+  pojedyncze grupki na miedzach i krzaki nad rzekami. Kępy wyznacza szum zależny tylko od
+  położenia, punkty leżą na siatce świata albo na krawędziach liczonych zawsze od tego samego
+  końca, więc kafle się zgadzają. Gęstość, rozmiary i kolory: sekcja `wildPlants`. Oba
+  kołyszą się na wietrze i zmieniają barwę z porą roku (shader `crownWind`).
+- **Drobne przedmioty** (`props.js`, ustawienia `props`) — przy bramie posesji 1–3 pojemniki
+  na odpady (zmieszane, plastik, papier, bio, szkło) i skrzynka na listy od strony ulicy; przy
+  części domów drewutnia z daszkiem przy ścianie i ławka w ogrodzie. Na części łąk kośnych
+  okrągłe bele (słoma albo owinięte białą folią) w krótkich rzędach wzdłuż kierunku koszenia,
+  wzdłuż alejek w parkach, na cmentarzach i placach ławki zwrócone do alejki (co druga z
+  koszem), a na skraju lasu od strony pól i łąk, z dala od dróg i zabudowań, ambony myśliwskie.
+  Każdy rodzaj to jedna instancjonowana siatka z kolorami wierzchołków na kafel.
 
 ### Rzeźba terenu
 
@@ -229,11 +285,26 @@ o rozdzielczości 1 m i zapisuje je w `terrain-detail.bin` (wycinki przechodzą 
 na pasie 12 m przy krawędzi). Dla węzła w Tychach: `terrain.bin` 1,9 MB, `terrain-detail.bin`
 4,7 MB (10 wycinków). Dane GUGiK są udostępniane bezpłatnie
 (art. 40a ustawy Prawo geodezyjne i kartograficzne). Bez tych plików świat jest płaski.
-Nic nie jest dodawane sztucznie — wzniesienia poza danymi NMT (np. Beskidy) nie istnieją.
+Poza drobną mikrorzeźbą (niżej) nic nie jest dodawane sztucznie — wzniesienia poza danymi NMT
+(np. Beskidy) nie istnieją.
 
-- Każdy kafelek ma własną siatkę terenu co 8 m (co 2 m tam, gdzie są wycinki 1 m) i kolizję
-  typu heightfield w Rapierze (w grupie „grunt”, której samochód nie dotyka — patrz
-  „Model jazdy”); poza kafelkami leży zgrubna siatka co 64 m.
+- Każdy kafelek ma własną siatkę terenu co 4 m (co 2 m tam, gdzie są wycinki 1 m; 8 m przy
+  wyłączonej mikrorzeźbie) i kolizję typu heightfield w Rapierze (w grupie „grunt”, której
+  samochód nie dotyka — patrz „Model jazdy”); poza kafelkami leży zgrubna siatka co 64 m.
+- **Mikrorzeźba gruntu** (`terrain.relief` w `game.json`, `groundRelief` w
+  `client/terrain.js`, `reliefAt` w `client/world.js`): na model NMT nakładane są łagodne
+  garby i niecki (szum wartości z trzech oktaw o długości fali 31, 13 i 6 m, do ±0,35 m).
+  Wygasają przy drogach, ścieżkach, torach i ciekach (do 2,5 m od krawędzi płasko, potem
+  narastają na 6 m) i nie ma ich na utwardzonych terenach (parkingi, place, tereny handlowe
+  i przemysłowe, budowy, podwórza gospodarstw, place zabaw), więc jezdnie, chodniki i
+  parkingi zostają gładkie. Zależą tylko od danych globalnych, więc kafelki się zszywają.
+  Siatka terenu kafelka i naturalne warstwy gruntu (trawniki, pola, lasy, zabudowa) są
+  dzielone co najwyżej co 4 m i przesuwane o mikrorzeźbę, z normalnymi z jej spadku; drzewa,
+  trawa GPU, płoty i działki stoją na niej, a `surfaceHeight` (auto poza drogą, postać,
+  życie) też ją uwzględnia. Drobniejsze nierówności, których nie niesie geometria, rysują
+  shadery: `ground` pochyla normalne według szumu (`bump`), a `field` — bruzdy i redliny w
+  poprzek rzędów (`furrows`; najgłębsze na polach ornych i okopowych, w lecie zasłonięte przez
+  zboże), zanikające, gdy stają się mniejsze niż piksel.
 - Po zbudowaniu kafelka jego obiekty są „nakładane” na teren (`drapeTile`): płaskie warstwy
   (obszary, woda, jezdnie, oznakowanie) i niska geometria są dzielone na krótkie odcinki
   i przesuwane wierzchołek po wierzchołku, a drzewa i drobne obiekty — o wysokość terenu
@@ -358,8 +429,17 @@ kępki trawy.
   błyszcząca nawierzchnia z kałużami; rano pojawia się mgła.
 - **Materiały PBR** (`client/textures.js`): proceduralne tekstury z mapami normalnych i
   chropowatości — trawnik (źdźbła, koniczyna, suche źdźbła; powtarzalność rozbija shader
-  drugą, obróconą próbką i dużymi plamami suchej i soczystej trawy), asfalt z pęknięciami, kostka brukowa, tynk, dachówka, siatka ogrodzeniowa;
-  UV w metrach, kolory z tagów OSM barwią tekstury.
+  drugą, obróconą próbką i dużymi plamami suchej i soczystej trawy), asfalt z pęknięciami, kostka brukowa, żwir, tynk, dachówka, siatka ogrodzeniowa;
+  UV w metrach, kolory z tagów OSM barwią tekstury. Ścieżki mają teksturę według
+  nawierzchni: asfalt (`surface=asphalt`, nieoznaczone drogi rowerowe), kostkę (chodniki,
+  nawierzchnie utwardzone) albo żwir (reszta, w tym nieoznaczone ścieżki polne i leśne).
+  Użytki bez trawnika dostają zestaw z `world.areaTextures`: parkingi i tereny przemysłowe
+  asfalt, place i tereny handlowe kostkę, budowy, podwórza, place zabaw i rabaty żwir, mokradła
+  trawnik; torowisko i podsypka — żwir.
+- **Beton i kamień** (shader `concrete`): krawężniki, cokoły ogrodzeń, słupki, schodki przed
+  drzwiami, obrzeża rabat, mury (`barrier=wall`, mury obronne, oporowe) i konstrukcje mostów
+  mają ziarno, zacieki i zabrudzenia liczone w przestrzeni świata (bez UV), ciemnieją w
+  deszczu i bieleją od śniegu.
 - **Budynki** (`client/buildingStyle.js`, shader `building` w `client/materialShaders.js`):
   każdy budynek dostaje archetyp (dom, kamienica, blok, pawilon handlowy, hala, budynek
   publiczny, garaż/szopa) i deterministyczny styl z ziarna swojego id: materiał elewacji
@@ -411,11 +491,22 @@ pojawia się poza kadrem i znika w oddali (`client/life.js`, `client/wildlife.js
   auta mają kinematyczne kolizje.
 - **Zaparkowane auta** — przy ulicach osiedlowych, w strefach zamieszkania i na drogach
   w zabudowie (do połowy na chodniku, poza skrzyżowaniami i wjazdami) oraz w rzędach na
-  parkingach z OSM (`landuse=parking`, poza alejkami). Rozmieszczenie jest deterministyczne;
-  miejsca kolidujące ze ścianami (budynki, płoty) są pomijane. Mają stałe kolizje.
+  parkingach z OSM (`landuse=parking`, poza alejkami). Nie parkują na mostach, na ulicach
+  węższych niż 4,5 m (do 7 m tylko po jednej, stałej stronie), w promieniu 6 m od przejść
+  (chodnik przecinający ulicę), przy wodzie ani obok parków, lasów, pól, cmentarzy, placów
+  zabaw i podobnych terenów (`life.parked` w `game.json`). Rozmieszczenie jest
+  deterministyczne; miejsca kolidujące ze ścianami (budynki, płoty) są pomijane. Mają stałe
+  kolizje. `pszczyna.life.debugParked()` podaje m.in. liczbę odrzuconych miejsc według
+  powodu.
 - **Przechodnie** — chodzą po chodnikach, ścieżkach, deptakach i poboczach ulic, przystają,
   przechodzą przez jezdnie na skrzyżowaniach (auta się przed nimi zatrzymują) i uskakują przed
-  nadjeżdżającym autem gracza. Ubrania, karnacja, włosy i wzrost są losowe; mniej ludzi nocą
+  nadjeżdżającym autem gracza. Chodnikiem przy ulicy chodzą tylko po tej stronie, która leży
+  w zabudowie (teren mieszkaniowy, usługowy, park itp. w zasięgu 6–25 m), nie nad wodą, nie
+  na moście i nie tam, gdzie obok biegnie osobny chodnik z OSM; strona, na której ktoś wszedł
+  w ścianę, jest wyłączana. Ścieżki i drogi rowerowe poza zabudową mają mniejszą wagę, polne
+  drogi żadnej (`life.pedestrians.remoteWeight`). Liczba ludzi zależy od długości dostępnych
+  chodników w promieniu (jedna osoba na ok. 110 m ważonej długości), więc na wsi jest ich
+  mniej niż w centrum. Ubrania, karnacja, włosy i wzrost są losowe; mniej ludzi nocą
   i w deszczu.
 - **Ptaki i kaczki** — stada ptaków krążą nad okolicą za dnia; krzyżówki (kaczory i kaczki)
   pływają po stawach (z pominięciem wysp), a zimą, gdy stawy zamarzają, ich nie ma.

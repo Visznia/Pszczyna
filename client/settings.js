@@ -47,8 +47,27 @@ const clock = (value) => {
   return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
 };
 
-/** Sections → items. `default` values come from game.json where the game already had one. */
+/**
+ * Sections → items. `default` values come from game.json where the game already had one;
+ * game.json "settings" can override any item's `default`, `min`, `max`, `step` or `options`
+ * by key (e.g. `"settings": { "trafficDensity": { "default": 0.5 } }`).
+ */
 export function createSettingsSchema(gameConfig = {}) {
+  const schema = buildSettingsSchema(gameConfig);
+  const overrides = gameConfig.settings ?? {};
+  for (const section of schema) {
+    for (const item of section.items) {
+      const override = item.key ? overrides[item.key] : null;
+      if (!override || typeof override !== "object") continue;
+      for (const field of ["default", "min", "max", "step", "options"]) {
+        if (override[field] !== undefined) item[field] = override[field];
+      }
+    }
+  }
+  return schema;
+}
+
+function buildSettingsSchema(gameConfig) {
   const graphics = gameConfig.graphics ?? {};
   const camera = gameConfig.camera ?? {};
   const carConfig = gameConfig.car ?? {};
@@ -172,10 +191,10 @@ export function createSettingsSchema(gameConfig = {}) {
           options: [["chase", "Zza samochodu"], ["far", "Daleki pościg"], ["hood", "Z maski"]],
         },
         { key: "fieldOfView", label: "Pole widzenia", type: "range", min: 45, max: 95, step: 1, default: camera.fieldOfView ?? 60, format: (value) => `${value}°` },
-        { key: "speedFov", label: "Poszerzanie widoku przy prędkości", type: "range", min: 0, max: 20, step: 1, default: 7, format: (value) => (value === 0 ? "wył." : `+${value}°`) },
-        { key: "cameraDistance", label: "Odległość kamery (kółko myszy)", type: "range", min: 5, max: 18, step: 0.5, default: camera.distance ?? 9, format: metres },
+        { key: "speedFov", label: "Poszerzanie widoku przy prędkości", type: "range", min: 0, max: 20, step: 1, default: camera.speedFov ?? 7, format: (value) => (value === 0 ? "wył." : `+${value}°`) },
+        { key: "cameraDistance", label: "Odległość kamery (kółko myszy)", type: "range", min: camera.minDistance ?? 5, max: camera.maxDistance ?? 18, step: camera.zoomStep ?? 0.5, default: camera.distance ?? 9, format: metres },
         { key: "cameraHeight", label: "Wysokość kamery", type: "range", min: 1.5, max: 10, step: 0.1, default: camera.height ?? 4.2, format: (value) => `${value.toFixed(1).replace(".", ",")} m` },
-        { key: "cameraSmoothing", label: "Bezwładność kamery", type: "range", min: 0, max: 1, step: 0.05, default: 0.5, format: percent, hint: "0% — kamera sztywno przy aucie, 100% — mocno opóźniona." },
+        { key: "cameraSmoothing", label: "Bezwładność kamery", type: "range", min: 0, max: 1, step: 0.05, default: camera.smoothing ?? 0.5, format: percent, hint: "0% — kamera sztywno przy aucie, 100% — mocno opóźniona." },
       ],
     },
     {

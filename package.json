@@ -6,6 +6,7 @@
   "scripts": {
     "fetch-map": "node scripts/fetch-map.mjs",
     "fetch-terrain": "node scripts/fetch-terrain.mjs",
+    "sync-config": "node scripts/sync-config.mjs",
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "test": "node --test",

@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { tunable } from "./tuning.js";
 
 export const CAMERA_MODES = ["chase", "far", "hood"];
 
@@ -17,11 +18,21 @@ export class FollowCamera {
     this.target = target;
     this.distance = config.distance ?? 6;
     this.height = config.height ?? 2;
+    this.minDistance = config.minDistance ?? 5;
+    this.maxDistance = config.maxDistance ?? 18;
+    this.zoomStep = config.zoomStep ?? 0.5;
+    /** Wider "far" chase view: distance and height multipliers. */
+    this.farScale = config.farScale ?? { distance: 1.7, height: 1.5 };
+    /** Driver's view: eye forward of / above the car origin, and the look-at point ahead. */
+    this.hood = config.hood ?? { forward: 0.35, height: 1.45, lookAhead: 25, lookHeight: 1.1 };
+    this.lookHeight = config.lookHeight ?? 1;
+    /** The chase camera keeps at least this much above the ground. */
+    this.groundClearance = config.groundClearance ?? 0.8;
     this.position = this.camera.position;
     /** "chase" (behind the car), "far" (wider chase view) or "hood" (driver's view over the bonnet). */
     this.mode = "chase";
     /** 0 = rigidly attached, 1 = lazy, lagging camera. */
-    this.smoothing = 0.3;
+    this.smoothing = config.smoothing ?? 0.3;
     /** Called with the new distance when the mouse wheel zooms. */
     this.onZoom = null;
     this.bindControls(domElement);
@@ -30,7 +41,7 @@ export class FollowCamera {
   bindControls(domElement) {
     domElement.addEventListener("wheel", (event) => {
       if (this.paused) return;
-      this.distance = THREE.MathUtils.clamp(this.distance + Math.sign(event.deltaY) * 0.5, 5, 18);
+      this.distance = THREE.MathUtils.clamp(this.distance + Math.sign(event.deltaY) * this.zoomStep, this.minDistance, this.maxDistance);
       this.onZoom?.(this.distance);
     }, { passive: true });
   }
@@ -46,18 +57,18 @@ export class FollowCamera {
     forward.set(0, 0, -1).applyQuaternion(target.quaternion).normalize();
     const hood = this.mode === "hood";
     if (hood) {
-      desired.copy(target.position).addScaledVector(forward, 0.35);
-      desired.y += 1.45;
-      lookAt.copy(target.position).addScaledVector(forward, 25);
-      lookAt.y += 1.1;
+      desired.copy(target.position).addScaledVector(forward, this.hood.forward);
+      desired.y += this.hood.height;
+      lookAt.copy(target.position).addScaledVector(forward, this.hood.lookAhead);
+      lookAt.y += this.hood.lookHeight;
     } else {
       const far = this.mode === "far";
-      const distance = this.distance * (far ? 1.7 : 1);
-      const height = this.height * (far ? 1.5 : 1);
+      const distance = this.distance * (far ? this.farScale.distance : 1);
+      const height = this.height * (far ? this.farScale.height : 1);
       desired.copy(target.position).addScaledVector(forward, -distance);
       desired.y += height;
       lookAt.copy(target.position);
-      lookAt.y += 1;
+      lookAt.y += this.lookHeight;
     }
 
     // From the bonnet the camera is part of the car; any lag would show its insides.
@@ -65,7 +76,7 @@ export class FollowCamera {
     this.position.lerp(desired, alpha);
     // Behind the car on a slope the chase camera must not sink into the hill.
     const floor = this.groundHeight?.(this.position.x, this.position.z);
-    if (floor !== undefined && this.position.y < floor + 0.8) this.position.y = floor + 0.8;
+    if (floor !== undefined && this.position.y < floor + this.groundClearance) this.position.y = floor + this.groundClearance;
     const smoothLook = this.camera.userData.lookAt ?? lookAt.clone();
     smoothLook.lerp(lookAt, hood ? 1 : alpha);
     this.camera.userData.lookAt = smoothLook;
@@ -77,6 +88,22 @@ const FREE_KEYS = new Set([
   "KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "KeyC", "Space", "ShiftLeft", "ShiftRight",
   "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
 ]);
+/** game.json "freeCamera": the spectator camera (F). */
+const FREE = tunable("freeCamera", {
+  speed: 14,
+  minSpeed: 2,
+  maxSpeed: 200,
+  /** Speed factor per wheel notch. */
+  wheelFactor: 1.25,
+  /** Speed multiplier with Shift. */
+  fastFactor: 4,
+  sensitivity: 0.0022,
+  maxPitch: 1.55,
+  /** Ease in/out of the movement (1/s). */
+  response: 8,
+  groundClearance: 0.5,
+});
+
 const move = new THREE.Vector3();
 const euler = new THREE.Euler(0, 0, 0, "YXZ");
 
@@ -95,10 +122,10 @@ export class FreeCamera {
     this.camera = camera;
     this.enabled = false;
     /** Base flying speed (m/s). */
-    this.speed = 14;
+    this.speed = FREE.speed;
     this.yaw = 0;
     this.pitch = 0;
-    this.sensitivity = 0.0022;
+    this.sensitivity = FREE.sensitivity;
     this.keys = new Set();
     /** Ground height at (x, z): the camera never goes below it. */
     this.groundHeight = null;
@@ -135,13 +162,13 @@ export class FreeCamera {
     });
     this.domElement.addEventListener("wheel", (event) => {
       if (!this.enabled) return;
-      this.speed = THREE.MathUtils.clamp(this.speed * (event.deltaY > 0 ? 1 / 1.25 : 1.25), 2, 200);
+      this.speed = THREE.MathUtils.clamp(this.speed * (event.deltaY > 0 ? 1 / FREE.wheelFactor : FREE.wheelFactor), FREE.minSpeed, FREE.maxSpeed);
     }, { passive: true });
   }
 
   look(dx, dy) {
     this.yaw -= dx * this.sensitivity;
-    this.pitch = THREE.MathUtils.clamp(this.pitch - dy * this.sensitivity, -1.55, 1.55);
+    this.pitch = THREE.MathUtils.clamp(this.pitch - dy * this.sensitivity, -FREE.maxPitch, FREE.maxPitch);
   }
 
   /** Starts flying from where the camera is now, looking the same way. */
@@ -176,14 +203,14 @@ export class FreeCamera {
       -cos * pitchCos * ahead - sin * right
     );
     if (move.lengthSq() > 1) move.normalize();
-    const fast = keys.has("ShiftLeft") || keys.has("ShiftRight") ? 4 : 1;
+    const fast = keys.has("ShiftLeft") || keys.has("ShiftRight") ? FREE.fastFactor : 1;
     move.multiplyScalar(this.speed * fast);
     // Eases in and out instead of starting and stopping dead.
-    this.velocity.lerp(move, 1 - Math.exp(-dt * 8));
+    this.velocity.lerp(move, 1 - Math.exp(-dt * FREE.response));
     const position = this.camera.position;
     position.addScaledVector(this.velocity, dt);
     const floor = this.groundHeight?.(position.x, position.z);
-    if (Number.isFinite(floor) && position.y < floor + 0.5) position.y = floor + 0.5;
+    if (Number.isFinite(floor) && position.y < floor + FREE.groundClearance) position.y = floor + FREE.groundClearance;
     euler.set(this.pitch, this.yaw, 0, "YXZ");
     this.camera.quaternion.setFromEuler(euler);
     this.heading.rotation.set(0, this.yaw, 0);

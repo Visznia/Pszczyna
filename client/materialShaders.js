@@ -1,4 +1,6 @@
 import * as THREE from "three";
+import { RELIEF } from "./terrain.js";
+import { tunable } from "./tuning.js";
 
 /**
  * Shader extensions for world materials. Materials built in the tile worker only carry
@@ -19,7 +21,19 @@ export const sharedUniforms = {
   uSeason: { value: new THREE.Vector4(0, 1, 0, 0) },
   /** Snow cover 0–1 (winter). */
   uSnow: { value: 0 },
+  /** groundLook: (large-scale variation, bare earth) strengths. */
+  uGroundLook: { value: new THREE.Vector2(1, 0.35) },
 };
+
+/** Look of natural ground (shader `ground`) and of ragged land-use edges (`fringe`). */
+const GROUND_LOOK = tunable("groundLook", {
+  // Large-scale (150–400 m) drift between dry, yellowish and lush, deep-green stretches (0 = off).
+  macroVariation: 1,
+  // Patches of bare, worn earth showing through the grass (0 = none).
+  bareEarth: 0.35,
+  // Size (m) of the clumps a land use frays into along its edge.
+  fringeClump: 2.6,
+}, (look) => sharedUniforms.uGroundLook.value.set(Number(look.macroVariation) || 0, Number(look.bareEarth) || 0));
 
 /** Stand-ins for textures a material may lack (unit tests, missing library entries). */
 const WHITE_TEXTURE = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
@@ -36,6 +50,7 @@ uniform float uLodFadeStart;
 uniform float uLodFadeEnd;
 uniform vec4 uSeason;
 uniform float uSnow;
+uniform vec2 uGroundLook;
 float pszHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float pszNoise(vec2 p) {
   vec2 i = floor(p);
@@ -43,6 +58,16 @@ float pszNoise(vec2 p) {
   vec2 u = f * f * (3.0 - 2.0 * f);
   return mix(mix(pszHash(i), pszHash(i + vec2(1.0, 0.0)), u.x),
              mix(pszHash(i + vec2(0.0, 1.0)), pszHash(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+/** 0–1 large-scale (150–400 m) dryness of natural ground: 0 damp and deep green, 1 sun-dried. */
+float pszGroundMacro(vec2 p) {
+  return pszNoise(p * 0.0042 + vec2(3.7, -1.3)) * 0.65 + pszNoise(p * 0.011 - 9.1) * 0.35;
+}
+/** Colour factor of the large-scale drift, with a cooler bluish-green cast here and there. */
+vec3 pszGroundMacroTint(vec2 p) {
+  vec3 tint = mix(vec3(0.84, 0.97, 0.8), vec3(1.16, 1.05, 0.74), smoothstep(0.22, 0.78, pszGroundMacro(p)));
+  tint *= mix(vec3(1.0), vec3(0.9, 0.98, 1.06), smoothstep(0.55, 0.85, pszNoise(p * 0.0063 - 21.3)) * 0.8);
+  return mix(vec3(1.0), tint, uGroundLook.x);
 }
 /** Lawn and meadow colour through the year. */
 vec3 pszSeasonGrass(vec3 c) {
@@ -117,12 +142,34 @@ const WORLD_POSITION_VARYING = {
   vertexBody: "vPszWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;",
 };
 
+/**
+ * Ragged land-use edges (shaderParams.fringe): the per-vertex `fringe` attribute runs from 0
+ * at the polygon's edge to 1 at the outer side of a strip laid around it; fragments are
+ * dropped where noise clumps fall below it, so the land use frays out into its neighbour in
+ * patches instead of ending on a line. Opaque (discard), so the painter's order is kept.
+ * Needs vPszWorld in the fragment stage.
+ */
+function addFringe(shader, material) {
+  if (!material?.userData?.shaderParams?.fringe) return;
+  shader.vertexShader = "attribute float fringe;\nvarying float vPszFringe;\n" +
+    replace(shader.vertexShader, "#include <begin_vertex>", "vPszFringe = fringe;");
+  const scale = (1 / Math.max(0.3, Number(GROUND_LOOK.fringeClump) || 2.6)).toFixed(4);
+  shader.fragmentShader = "varying float vPszFringe;\n" + replace(shader.fragmentShader, "#include <clipping_planes_fragment>", /* glsl */ `
+    if (vPszFringe > 0.001) {
+      vec2 pszFq = vPszWorld.xz * ${scale};
+      float pszClump = pszNoise(pszFq) * 0.55 + pszNoise(pszFq * 2.7 + 13.1) * 0.3 + pszNoise(pszFq * 7.3 - 5.7) * 0.15;
+      if (pszClump < vPszFringe * 1.15 - 0.08) discard;
+    }
+  `);
+}
+
 /** Wet asphalt and paving: darker, glossier, with puddles in noise-shaped hollows. */
-function wet(shader) {
+function wet(shader, material) {
   bindUniforms(shader);
   shader.vertexShader = WORLD_POSITION_VARYING.vertexHead + replace(
     shader.vertexShader, "#include <begin_vertex>", WORLD_POSITION_VARYING.vertexBody
   );
+  addFringe(shader, material);
   shader.fragmentShader = "varying vec3 vPszWorld;\n" + replace(
     shader.fragmentShader,
     "#include <roughnessmap_fragment>",
@@ -137,6 +184,29 @@ function wet(shader) {
 }
 
 /**
+ * Concrete and stone (kerbs, steps, plinths, bridges): grain and weathering stains drawn in
+ * world space, so the geometry needs no UVs; a little bump from the grain. Darker when wet.
+ */
+function concrete(shader) {
+  bindUniforms(shader);
+  addWorldPosition(shader);
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <color_fragment>", /* glsl */ `
+    vec3 pszC = vPszWorld;
+    // Grain fades to its average once it gets smaller than a pixel.
+    float pszGrainFade = clamp(1.0 - length(fwidth(pszC)) * 5.0, 0.0, 1.0);
+    float pszGrain = mix(0.5, pszNoise(pszC.xz * 7.0 + pszC.y * 5.3) * 0.6 + pszNoise(pszC.zx * 17.0 - pszC.y * 13.1) * 0.4, pszGrainFade);
+    float pszStain = smoothstep(0.5, 0.9, pszNoise(pszC.xz * 0.6 + pszC.y * 0.9 + 7.0));
+    float pszDirt = smoothstep(0.55, 0.85, pszNoise(pszC.xz * 2.2 - pszC.y * 1.7));
+    diffuseColor.rgb *= (0.88 + 0.2 * pszGrain) * mix(1.0, 0.8, pszStain * 0.8) * mix(1.0, 0.9, pszDirt);
+    diffuseColor.rgb *= mix(1.0, 0.68, uWetness);
+  `);
+  shader.fragmentShader = replace(shader.fragmentShader, "#include <roughnessmap_fragment>", /* glsl */ `
+    roughnessFactor = mix(roughnessFactor, 0.45, uWetness * (1.0 - pszDirt * 0.5));
+  `);
+  addSnow(shader, 0.7);
+}
+
+/**
  * Grass ground: breaks texture tiling with a second, rotated and scaled sample blended by
  * noise, and adds large dry/lush patches in world space. Gets darker when wet.
  */
@@ -145,6 +215,7 @@ function ground(shader, material) {
   shader.vertexShader = WORLD_POSITION_VARYING.vertexHead + replace(
     shader.vertexShader, "#include <begin_vertex>", WORLD_POSITION_VARYING.vertexBody
   );
+  addFringe(shader, material);
   // shaderParams.depthDrop (a tile's ground): depth is written as if the surface lay that many
   // metres lower, so ground layers painted on it (no depth writes) and ditches pass the test
   // while a hill still hides what lies behind it.
@@ -181,10 +252,37 @@ function ground(shader, material) {
     float pszLush = smoothstep(0.55, 0.85, pszNoise(vPszWorld.xz * 0.04 + 17.0));
     diffuseColor.rgb *= mix(vec3(1.0), vec3(1.12, 1.03, 0.72), pszDry * 0.55);
     diffuseColor.rgb *= mix(vec3(1.0), vec3(0.8, 0.92, 0.78), pszLush * 0.5);
+    // Large-scale drift (150–400 m): sun-dried, yellowish stretches against deep-green, damp ones.
+    diffuseColor.rgb *= pszGroundMacroTint(vPszWorld.xz);
+    // Worn, bare earth showing through (~5–15 m patches), more of it in the dry stretches.
+    float pszBare = smoothstep(0.74, 0.9, pszNoise(vPszWorld.xz * 0.085 + 41.0) * 0.7 + pszNoise(vPszWorld.xz * 0.55 - 3.0) * 0.3);
+    pszBare *= smoothstep(0.3, 0.7, pszGroundMacro(vPszWorld.xz)) * uGroundLook.y;
+    vec3 pszEarth = vec3(0.24, 0.19, 0.13) * (0.75 + 0.5 * pszNoise(vPszWorld.xz * 1.9));
+    diffuseColor.rgb = mix(diffuseColor.rgb, pszEarth, pszBare);
     diffuseColor.rgb *= mix(1.0, 0.72, uWetness);
     diffuseColor.rgb = pszSeasonGrass(diffuseColor.rgb);
     `
   );
+  // Bumps finer than the geometry's micro-relief (terrain.relief.bump): shading only, faded
+  // out where a bump gets smaller than a few pixels.
+  const bump = Math.max(0, Number(RELIEF.enabled ? RELIEF.bump : 0) || 0);
+  if (bump > 0) {
+    shader.fragmentShader = replace(shader.fragmentShader, "#include <normal_fragment_maps>", /* glsl */ `
+    {
+      vec2 pszP = vPszWorld.xz;
+      float pszFade = clamp(1.0 - length(fwidth(pszP)) / 0.6, 0.0, 1.0);
+      if (pszFade > 0.0) {
+        const float e = 0.25;
+        #define PSZ_BUMP(q) (pszNoise((q) * 0.55) + 0.45 * pszNoise((q) * 1.7 + 3.1))
+        float h0 = PSZ_BUMP(pszP);
+        vec2 grad = vec2(PSZ_BUMP(pszP + vec2(e, 0.0)) - h0, PSZ_BUMP(pszP + vec2(0.0, e)) - h0) / e;
+        #undef PSZ_BUMP
+        vec3 tilt = vec3(-grad.x, 0.0, -grad.y) * ${(bump * 0.45).toFixed(3)} * pszFade;
+        normal = normalize(normal + (viewMatrix * vec4(tilt, 0.0)).xyz);
+      }
+    }
+    `);
+  }
   addSnow(shader, 1);
 }
 
@@ -245,6 +343,27 @@ function field(shader) {
       diffuseColor.rgb *= pow(colour, vec3(2.2));
     }
   `);
+  // Furrows and ridges of row crops and ploughland tilt the normal across the rows
+  // (terrain.relief.furrows), fading out where rows get smaller than a pixel.
+  const furrows = Math.max(0, Number(RELIEF.enabled ? RELIEF.furrows : 0) || 0);
+  if (furrows > 0) {
+    shader.fragmentShader = replace(shader.fragmentShader, "#include <normal_fragment_maps>", /* glsl */ `
+    {
+      vec2 pszDir = normalize(vField.yz + vec2(1e-5, 0.0));
+      vec2 pszAcross = vec2(-pszDir.y, pszDir.x);
+      float pszCross = dot(vPszWorld.xz, pszAcross);
+      float pszCrop = floor(vField.x + 0.5);
+      // Ploughland and root crops have deep ridges, maize clear rows, cereal and hay barely any.
+      float pszDepth = pszCrop < 1.5 ? 0.15 : pszCrop < 2.5 ? 0.55 : pszCrop < 3.5 ? 1.0 : 0.05;
+      // Dense crops in summer hide the soil.
+      pszDepth *= pszCrop < 2.5 ? (uSeason.x * 0.8 + uSeason.y * 0.3 + uSeason.z * 0.7 + uSeason.w) : 1.0;
+      float pszFade = clamp(1.0 - fwidth(pszCross) / 0.3, 0.0, 1.0);
+      float pszSlope = cos(pszCross * 6.2831853 / 0.75) * pszDepth * pszFade * ${(furrows * 0.9).toFixed(3)};
+      vec3 tilt = vec3(pszAcross.x, 0.0, pszAcross.y) * pszSlope;
+      normal = normalize(normal + (viewMatrix * vec4(tilt, 0.0)).xyz);
+    }
+    `);
+  }
   addSnow(shader, 1);
 }
 
@@ -923,6 +1042,7 @@ const GROUND_PATCHES = /* glsl */ `
       float pszDry = smoothstep(0.5, 0.85, pszNoise(pszRoot.xz * 0.025) * 0.7 + pszNoise(pszRoot.xz * 0.09) * 0.3);
       float pszLush = smoothstep(0.55, 0.85, pszNoise(pszRoot.xz * 0.04 + 17.0));
       vPszPatch = mix(vec3(1.0), vec3(1.12, 1.03, 0.72), pszDry * 0.55) * mix(vec3(1.0), vec3(0.8, 0.92, 0.78), pszLush * 0.5);
+      vPszPatch *= pszGroundMacroTint(pszRoot.xz);
 `;
 
 /**
@@ -1205,7 +1325,7 @@ function water(shader, material) {
   `);
 }
 
-const PATCHES = { water, wet, ground, field, building, fence, lamp, lightPool, treeWind, treeWindDepth, crownWind, grassBlades, flowers, impostor, treeImpostor };
+const PATCHES = { water, wet, ground, concrete, field, building, fence, lamp, lightPool, treeWind, treeWindDepth, crownWind, grassBlades, flowers, impostor, treeImpostor };
 
 /** Idempotently installs the shader extension named by `material.userData.shader`. */
 export function applyMaterialShader(material) {

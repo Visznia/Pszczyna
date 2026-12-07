@@ -2,16 +2,20 @@ import * as THREE from "three";
 import { applyMaterialShader, sharedUniforms } from "./materialShaders.js";
 import { impostorBounds, loadModelParts, TREE_SPECIES_URLS } from "./world.js";
 import { IMPOSTOR_FRAMES } from "./treeImpostors.js";
+import { tunable } from "./tuning.js";
 
 /** Layer seen only by the sun's shadow camera: near trees drawn just into the shadow map. */
 export const SHADOW_ONLY_LAYER = 3;
 const SPECIES = Object.keys(TREE_SPECIES_URLS);
-// Near tree lists are rebuilt after the camera or the shadow focus moves this far (m).
-const REBUILD_STEP = 4;
-// Shadow casters are looked for this far around the focus (longer shadows are faint anyway).
-const SHADOW_SEARCH = 160;
-// Shadow casters are re-picked at least this often (s), as the sun moves.
-const SHADOW_REFRESH = 2;
+/** game.json "foliage": near tree lists and tree shadow casters. */
+const FOLIAGE = tunable("foliage", {
+  // Near tree lists are rebuilt after the camera or the shadow focus moves this far (m).
+  rebuildStep: 4,
+  // Shadow casters are looked for this far around the focus (longer shadows are faint anyway).
+  shadowSearch: 160,
+  // Shadow casters are re-picked at least this often (s), as the sun moves.
+  shadowRefresh: 2,
+});
 
 /**
  * Tree LOD for the whole loaded world. Tiles only ship instance batches (positions, scale,
@@ -187,8 +191,8 @@ export async function createTreeSystem({ scene, world, shadowLight }) {
     }
     for (const name of SPECIES) {
       const entry = species[name];
-      const reach = fadeEnd + entry.radius * 2.6 + REBUILD_STEP;
-      const shadowReach = SHADOW_SEARCH + entry.radius * 2.6;
+      const reach = fadeEnd + entry.radius * 2.6 + FOLIAGE.rebuildStep;
+      const shadowReach = FOLIAGE.shadowSearch + entry.radius * 2.6;
       const picked = [];
       const casters = [];
       for (const batch of batches) {
@@ -208,9 +212,9 @@ export async function createTreeSystem({ scene, world, shadowLight }) {
             const dx = x - cameraPosition.x;
             const dy = y - cameraPosition.y;
             const dz = z - cameraPosition.z;
-            if (Math.sqrt(dx * dx + dy * dy + dz * dz) - r < fadeEnd + REBUILD_STEP) picked.push(batch, index);
+            if (Math.sqrt(dx * dx + dy * dy + dz * dz) - r < fadeEnd + FOLIAGE.rebuildStep) picked.push(batch, index);
           }
-          if (shadowBatch && sphereInPlanes(shadowPlanes, x, y + entry.bounds.centerY * scale, z, r + REBUILD_STEP)) casters.push(batch, index);
+          if (shadowBatch && sphereInPlanes(shadowPlanes, x, y + entry.bounds.centerY * scale, z, r + FOLIAGE.rebuildStep)) casters.push(batch, index);
         }
       }
       const candidates = entry.candidates;
@@ -327,8 +331,8 @@ export async function createTreeSystem({ scene, world, shadowLight }) {
       if (cardsDirty) rebuildCards();
       const cameraPosition = camera.getWorldPosition(_cameraPosition);
       shadowAge += dt;
-      if (nearDirty || (castShadows && shadowAge > SHADOW_REFRESH) || cameraPosition.distanceToSquared(lastCamera) > REBUILD_STEP ** 2 ||
-        (castShadows && (focus.x - lastFocus.x) ** 2 + (focus.z - lastFocus.z) ** 2 > (REBUILD_STEP / 2) ** 2)) {
+      if (nearDirty || (castShadows && shadowAge > FOLIAGE.shadowRefresh) || cameraPosition.distanceToSquared(lastCamera) > FOLIAGE.rebuildStep ** 2 ||
+        (castShadows && (focus.x - lastFocus.x) ** 2 + (focus.z - lastFocus.z) ** 2 > (FOLIAGE.rebuildStep / 2) ** 2)) {
         rebuildNear(cameraPosition, focus);
       }
       cullNear(camera);

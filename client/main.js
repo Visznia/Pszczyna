@@ -19,6 +19,7 @@ import { createTreeSystem } from "./foliage.js";
 import { createLife } from "./life.js";
 import { createWaterIndex, createWildlife } from "./wildlife.js";
 import { WalkCamera, Walker } from "./onFoot.js";
+import { applyGameConfig } from "./tuning.js";
 
 const app = document.querySelector("#app");
 // Relative to the page, so the game also runs from a subdirectory (GitHub Pages).
@@ -28,7 +29,31 @@ const STATIC_BUILD = import.meta.env.VITE_STATIC === "1";
 const configResponse = await fetch(new URL("config/game.json", BASE_URL));
 if (!configResponse.ok) throw new Error(`Nie udało się pobrać konfiguracji gry: ${configResponse.status}`);
 const gameConfig = await configResponse.json();
+// Every module's tunable constants (see tuning.js) take their game.json values before anything is built.
+applyGameConfig(gameConfig);
 const graphicsConfig = gameConfig.graphics ?? {};
+/** game.json "gameplay": the main loop and switching between the car and walking. */
+const gameplay = {
+  physicsRate: 60,
+  gravity: -9.81,
+  maxPixelRatio: 2,
+  /** The car follows surfaces (ground, decks) at most this high above its wheels. */
+  carStepHeight: 0.6,
+  exitCarMaxSpeedKmh: 6,
+  /** Getting out: distance from the car's centre to the driver's side. */
+  exitSideOffset: 1.6,
+  enterCarDistance: 4,
+  /** Half lengths of the player's car and walker that traffic keeps clear of. */
+  playerCarHalfLength: 2.3,
+  walkerHalfLength: 0.5,
+  /** Speed (km/h) at which the speed field of view reaches its full amount, and the FOV response (1/s). */
+  speedFovFullKmh: 125,
+  fovResponse: 3,
+  /** Extra headlight level when it rains or there is fog. */
+  badWeatherLights: 0.25,
+  statusFlashSeconds: 2.5,
+  ...gameConfig.gameplay,
+};
 const qualityPresets = graphicsConfig.qualityPresets ?? {};
 
 // No MSAA and no alpha: the image goes through the post-processing chain (SMAA at the end).
@@ -36,7 +61,7 @@ const renderer = new THREE.WebGLRenderer({
   antialias: false,
   powerPreference: "high-performance",
 });
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setPixelRatio(Math.min(devicePixelRatio, gameplay.maxPixelRatio));
 renderer.setSize(innerWidth, innerHeight);
 renderer.shadowMap.enabled = true;
 // PCF: filtered shadows whose edge width is the light's shadow.radius ("Miękkość cieni").
@@ -54,7 +79,7 @@ const environment = createEnvironment({ renderer, scene, config: graphicsConfig 
 const sun = environment.keyLight;
 
 await RAPIER.init();
-const worldPhysics = new RAPIER.World({ x: 0, y: -9.81, z: 0 });
+const worldPhysics = new RAPIER.World({ x: 0, y: gameplay.gravity, z: 0 });
 // World geometry reaches physics through this sink, so the same code can record colliders in the tile worker.
 // Ground (terrain, bridge decks) is in its own collision group: the car rides on the surface
 // height through its suspension (car.js) and collides only with walls (buildings, railings).
@@ -136,7 +161,7 @@ const startupProgress = setInterval(() => {
 }, 150);
 
 // The car follows the highest surface (ground or a deck) at most a kerb's step above its wheels.
-const car = new Car(scene, worldPhysics, spawn, gameConfig.car, (x, z, nearY) => gameWorld.surfaceHeight(x, z, nearY, 0.6));
+const car = new Car(scene, worldPhysics, spawn, gameConfig.car, (x, z, nearY) => gameWorld.surfaceHeight(x, z, nearY, gameplay.carStepHeight));
 await Promise.all([car.modelReady, startupTiles]);
 clearInterval(startupProgress);
 console.info(`Start: ${Math.round(performance.now())} ms, kafelki: ${tileStreamer.stats().loaded}`);
@@ -172,7 +197,7 @@ function showHelp() {
 function flashStatus(text) {
   if (!statusElement) return;
   statusElement.textContent = text;
-  statusFlash = 2.5;
+  statusFlash = gameplay.statusFlashSeconds;
 }
 function setMode(next) {
   mode = next;
@@ -199,7 +224,7 @@ function carYaw() {
 }
 /** Gets out on the driver's side (left in Poland) once the car has (nearly) stopped. */
 function exitCar() {
-  if (car.getTelemetry().speedKmh > 6) {
+  if (car.getTelemetry().speedKmh > gameplay.exitCarMaxSpeedKmh) {
     flashStatus("Zatrzymaj auto, aby wysiąść");
     return;
   }
@@ -207,14 +232,14 @@ function exitCar() {
   const leftX = -Math.cos(yaw);
   const leftZ = Math.sin(yaw);
   const position = car.position;
-  walker.enter(position.x + leftX * 1.6, position.z + leftZ * 1.6, yaw, position.y);
+  walker.enter(position.x + leftX * gameplay.exitSideOffset, position.z + leftZ * gameplay.exitSideOffset, yaw, position.y);
   walkCamera.enable(yaw);
   groundMode = "walk";
   setMode("walk");
 }
 function enterCar() {
   const position = car.position;
-  if (Math.hypot(walker.position.x - position.x, walker.position.z - position.z) > 4) {
+  if (Math.hypot(walker.position.x - position.x, walker.position.z - position.z) > gameplay.enterCarDistance) {
     flashStatus("Podejdź bliżej auta, aby wsiąść (E)");
     return;
   }
@@ -241,7 +266,7 @@ if (STATIC_BUILD) document.querySelector("#osm-editor-toggle")?.remove();
 // --- settings ------------------------------------------------------------------------------
 const settings = createSettingsStore(createSettingsSchema(gameConfig), { presets: qualityPresets });
 let fpsLimit = 0;
-let speedFov = 7;
+let speedFov = gameConfig.camera.speedFov ?? 7;
 let baseFieldOfView = gameConfig.camera.fieldOfView ?? 60;
 const TONE_MAPPINGS = {
   aces: THREE.ACESFilmicToneMapping,
@@ -251,7 +276,7 @@ const TONE_MAPPINGS = {
 };
 
 function applyResolution() {
-  renderer.setPixelRatio(Math.min(devicePixelRatio * settings.get("renderScale"), 2));
+  renderer.setPixelRatio(Math.min(devicePixelRatio * settings.get("renderScale"), gameplay.maxPixelRatio));
   renderer.setSize(innerWidth, innerHeight);
   postprocessing.resize();
 }
@@ -402,7 +427,7 @@ const clock = new THREE.Clock();
 let fpsFrames = 0;
 let fpsTime = 0;
 let locationUpdateTime = 1;
-const physicsStep = 1 / 60;
+const physicsStep = 1 / gameplay.physicsRate;
 let physicsAccumulator = 0;
 
 let lastFrameTime = 0;
@@ -448,7 +473,7 @@ function animate(now = performance.now()) {
 
   tileStreamer.update(focus, cameraController.camera.far);
   grassField.update(focus);
-  car.setLights(mode === "drive" ? Math.min(1, environment.night + (environment.weather === "clear" ? 0 : 0.25)) : 0);
+  car.setLights(mode === "drive" ? Math.min(1, environment.night + (environment.weather === "clear" ? 0 : gameplay.badWeatherLights)) : 0);
   postprocessing.setNight(environment.night);
   environmentUiTime += dt;
   if (environment.timeFlow && environmentUiTime > 0.5) {
@@ -459,8 +484,8 @@ function animate(now = performance.now()) {
   const env = { hours: environment.hours, night: environment.night, weather: environment.weather };
   const carVelocity = car.body.linvel();
   const carSpeed = Math.hypot(carVelocity.x, carVelocity.z);
-  const players = [{ x: car.position.x, z: car.position.z, half: 2.3 }];
-  if (walker.active) players.push({ x: walker.position.x, z: walker.position.z, half: 0.5 });
+  const players = [{ x: car.position.x, z: car.position.z, half: gameplay.playerCarHalfLength }];
+  if (walker.active) players.push({ x: walker.position.x, z: walker.position.z, half: gameplay.walkerHalfLength });
   life.update(dt, focus, {
     players,
     playerCar: carSpeed > 0.1 ? { x: car.position.x, z: car.position.z, speed: carSpeed, dirX: carVelocity.x / carSpeed, dirZ: carVelocity.z / carSpeed } : null,
@@ -474,12 +499,12 @@ function animate(now = performance.now()) {
   minimap.update(focus, freeMode ? freeCamera.heading : mode === "walk" ? walker.heading : car.object);
   const telemetry = mode === "walk" ? walker.getTelemetry() : car.getTelemetry();
   hud.update(telemetry);
-  const speedRatio = THREE.MathUtils.clamp(telemetry.speedKmh / 125, 0, 1);
+  const speedRatio = THREE.MathUtils.clamp(telemetry.speedKmh / gameplay.speedFovFullKmh, 0, 1);
   const targetFieldOfView = baseFieldOfView + (mode === "drive" ? speedRatio * speedFov : 0);
   cameraController.camera.fov = THREE.MathUtils.lerp(
     cameraController.camera.fov,
     targetFieldOfView,
-    1 - Math.exp(-dt * 3)
+    1 - Math.exp(-dt * gameplay.fovResponse)
   );
   cameraController.camera.updateProjectionMatrix();
   locationUpdateTime += dt;

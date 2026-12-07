@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { KTX2Loader } from "three/addons/loaders/KTX2Loader.js";
 import { GameWorld, setModelKtx2Loader } from "./world.js";
 import { serializeScene } from "./sceneTransfer.js";
+import { applyGameConfig } from "./tuning.js";
 
 /**
  * Builds tile geometry off the main thread. Tiles are processed one at a time; the main
@@ -40,6 +41,8 @@ async function init(message) {
     dxtSupported: false, bptcSupported: false, pvrtcSupported: false,
   };
   setModelKtx2Loader(ktx2Loader);
+  // The same game.json values as on the main thread, so tiles match the base world.
+  applyGameConfig(message.gameConfig ?? {});
   world = new GameWorld(new THREE.Group(), null, message.gameConfig ?? {});
   world.initBase(await fetchJson(baseUrl));
   await world.loadTerrain(baseUrl);

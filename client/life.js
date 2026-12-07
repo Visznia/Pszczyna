@@ -6,6 +6,8 @@ import {
 } from "./lifeNetwork.js";
 import { createCarFleet, randomPaint } from "./vehicles.js";
 import { createCrowdMesh, randomLook } from "./humans.js";
+import { createWaterIndex } from "./wildlife.js";
+import { tunable } from "./tuning.js";
 
 /**
  * The town's inhabitants around the player: traffic on the OSM roads, cars parked along
@@ -17,29 +19,171 @@ import { createCrowdMesh, randomLook } from "./humans.js";
 // Surfaces are laid a little above the terrain (see ROAD_SURFACE_Y and KERB_HEIGHT in world.js).
 const ROAD_Y = 0.13;
 const WALK_Y = 0.19;
-const CAR_HALF_LENGTH = 2.3;
-const CAR_HALF_WIDTH = 0.96;
+/** Where segment a→b crosses segment c→d, as a fraction of a→b, or null. */
+function segmentHit(a, b, c, d) {
+  const rx = b.x - a.x; const rz = b.z - a.z;
+  const sx = d.x - c.x; const sz = d.z - c.z;
+  const denominator = rx * sz - rz * sx;
+  if (Math.abs(denominator) < 1e-9) return null;
+  const t = ((c.x - a.x) * sz - (c.z - a.z) * sx) / denominator;
+  const u = ((c.x - a.x) * rz - (c.z - a.z) * rx) / denominator;
+  return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? t : null;
+}
+
 // Rapier groups (see car.js): kinematic NPC cars and parked cars are walls for the player.
 const WALL_QUERY_GROUPS = (0x0004 << 16) | 0x0002;
-const URBAN_AREA_KINDS = new Set(["residential", "retail", "commercial"]);
-const PARKED_STREET_TYPES = new Set(["residential", "living_street", "unclassified", "tertiary"]);
+
+/** game.json "life": traffic, parked cars and pedestrians (distances in m, speeds in m/s). */
+const LIFE = tunable("life", {
+  seed: 0x5eed,
+  /** Collision box of NPC and parked cars (half extents). */
+  carHalfLength: 2.3,
+  carHalfWidth: 0.96,
+  /** Land use whose streets get parked cars. */
+  urbanAreaKinds: new Set(["residential", "retail", "commercial"]),
+  /** Night base, the day plateau (start/end ramps in hours) and rush-hour bumps. */
+  trafficByHour: {
+    night: 0.12, day: 0.6, dayStart: [5, 7.5], dayEnd: [20.5, 23.5],
+    peaks: [{ hour: 7.5, width: 1.2, amount: 0.35 }, { hour: 16, width: 1.6, amount: 0.4 }],
+  },
+  pedestriansByHour: { night: 0.06, dayStart: [6, 9], dayEnd: [19, 22.5] },
+  traffic: {
+    maxCars: 34,
+    fleetCapacity: 420,
+    candidateRadius: 460,
+    candidateRefreshSeconds: 2,
+    candidateRefreshDistance: 60,
+    minEdgeLength: 8,
+    minWidth: 3.2,
+    defaultWidth: 6,
+    spawnMinDistance: 140,
+    spawnMaxDistance: 440,
+    /** Within this distance cars never appear in view. */
+    spawnHiddenWithin: 300,
+    minSpacing: 22,
+    despawnDistance: 540,
+    surplusDistance: 200,
+    /** Cars closer than this get a kinematic Rapier body. */
+    bodyDistance: 160,
+    cornerRadius: 7,
+    maxLaneWidth: 3.5,
+    rightLaneShare: 0.75,
+    temperMin: 0.88,
+    temperRange: 0.22,
+    startSpeedFactor: 0.7,
+    bendLookAhead: 18,
+    bendSpeed: 5,
+    uTurnSpeed: 2.5,
+    turnSpeed: 4.5,
+    junctionDeceleration: 2.2,
+    yieldDistance: 24,
+    yieldDeceleration: 3,
+    maxWaitBeforeIgnoring: 4,
+    deadlockSeconds: 6,
+    lookAhead: 45,
+    followTime: 1.1,
+    stopGap: 2.5,
+    followDeceleration: 4,
+    acceleration: 2.2,
+    braking: 3.5,
+    hardBraking: 6,
+  },
+  parked: {
+    /** Street types with cars along them and the share of spots taken. */
+    occupancy: { living_street: 0.5, residential: 0.34, unclassified: 0.14, tertiary: 0.14 },
+    minStreetLength: 20,
+    streetEndMargin: 9,
+    streetSpacing: 6.2,
+    kerbOffset: 0.55,
+    lotRowSpacing: 5.6,
+    lotColumnSpacing: 2.6,
+    lotOccupancyMin: 0.5,
+    lotOccupancyRange: 0.35,
+    radius: 260,
+    newSourcesPerSecond: 12,
+    /** Narrower streets get no parked cars; below twoSidesMinWidth only one side has them. */
+    minStreetWidth: 4.5,
+    twoSidesMinWidth: 7,
+    /** Land use a parked car never stands in (a car on a verge of `grass` is fine). */
+    forbiddenAreaKinds: new Set([
+      "park", "forest", "water", "wetland", "farmland", "cemetery", "playground", "flowerbed", "plaza", "orchard",
+      "allotments", "recreation",
+    ]),
+    /** Kept free on both sides of a footway crossing the street (m). */
+    crossingClearance: 6,
+  },
+  pedestrians: {
+    maxPeople: 150,
+    crowdCapacity: 260,
+    candidateRadius: 230,
+    minEdgeLength: 3,
+    footwayWidth: 1.5,
+    sidewalkWidth: 6,
+    sidewalkOffset: 1.45,
+    spawnMinDistance: 35,
+    spawnMaxDistance: 230,
+    spawnHiddenWithin: 90,
+    despawnDistance: 270,
+    surplusDistance: 70,
+    cornerRadius: 1.6,
+    paceMin: 1.05,
+    paceRange: 0.5,
+    /** Chance per second that someone stops, and for how long (s). */
+    pauseChance: 0.012,
+    pauseMin: 2,
+    pauseRange: 7,
+    dodgeSpeed: 4.5,
+    /** Share of people out in bad weather. */
+    weather: { rain: 0.35, fog: 0.7 },
+    /**
+     * Where people walk. Land use counting as "town" (also parks, cemeteries …): streets
+     * without an OSM footway get walkers beside them only where town land lies within
+     * `townReach` m of that side; paths away from town get `remoteWeight` of their usual share.
+     */
+    townAreaKinds: new Set([
+      "residential", "retail", "commercial", "education", "religious", "park", "recreation", "cemetery",
+      "plaza", "playground", "allotments", "parking",
+    ]),
+    townReach: [6, 14, 25],
+    remoteWeight: { path: 0.2, footway: 0.3, cycleway: 0.1, track: 0, bridleway: 0, steps: 1, pedestrian: 1, platform: 1, living_street: 1 },
+    /** A street side is left to an OSM footway running alongside it within this distance (m). */
+    parallelFootway: 7,
+    /** Seconds between checks that someone beside a street has not walked into a wall. */
+    wallCheckSeconds: 0.5,
+    /**
+     * At most one person per this much walkable length (m × class weight) around the focus, so a
+     * suburb of houses has a few walkers and the old town is busy (up to maxPeople).
+     */
+    weightedMetresPerPerson: 110,
+  },
+});
 
 /** How busy the streets are at an hour of the day (0–1): night quiet, rush hours busiest. */
 export function trafficAtHour(hours) {
+  const curve = LIFE.trafficByHour;
   const bump = (centre, width) => Math.exp(-(((hours - centre) / width) ** 2));
-  const day = THREE.MathUtils.smoothstep(hours, 5, 7.5) * (1 - THREE.MathUtils.smoothstep(hours, 20.5, 23.5));
-  return Math.min(1, 0.12 + day * 0.6 + bump(7.5, 1.2) * 0.35 + bump(16, 1.6) * 0.4);
+  const day = THREE.MathUtils.smoothstep(hours, ...curve.dayStart) * (1 - THREE.MathUtils.smoothstep(hours, ...curve.dayEnd));
+  let level = curve.night + day * curve.day;
+  for (const peak of curve.peaks) level += bump(peak.hour, peak.width) * peak.amount;
+  return Math.min(1, level);
 }
 
 /** How many people are out (0–1): few at night, most around midday and the afternoon. */
 export function pedestriansAtHour(hours) {
-  const day = THREE.MathUtils.smoothstep(hours, 6, 9) * (1 - THREE.MathUtils.smoothstep(hours, 19, 22.5));
-  return 0.06 + day * 0.94;
+  const curve = LIFE.pedestriansByHour;
+  const day = THREE.MathUtils.smoothstep(hours, ...curve.dayStart) * (1 - THREE.MathUtils.smoothstep(hours, ...curve.dayEnd));
+  return curve.night + day * (1 - curve.night);
 }
 
 export async function createLife({ scene, world, physics, camera }) {
   const toLocal = (lon, lat) => world.geoToLocal(lon, lat);
-  const random = createRandom(0x5eed);
+  const random = createRandom(LIFE.seed);
+  // Read after applyGameConfig (createLife runs after it).
+  const T = LIFE.traffic;
+  const P = LIFE.pedestrians;
+  const K = LIFE.parked;
+  const CAR_HALF_LENGTH = LIFE.carHalfLength;
+  const CAR_HALF_WIDTH = LIFE.carHalfWidth;
 
   // --- networks -----------------------------------------------------------------------------
   const roads = buildNetwork(world.mapWays ?? [], toLocal, (way) => {
@@ -48,7 +192,7 @@ export async function createLife({ scene, world, physics, camera }) {
     return {
       ...drive,
       speed: speedLimit(way),
-      width: Math.max(3.2, way.width ?? 6),
+      width: Math.max(T.minWidth, way.width ?? T.defaultWidth),
       lanes: Number(way.lanes) || 0,
       bridge: Boolean(way.bridge),
     };
@@ -56,13 +200,61 @@ export async function createLife({ scene, world, physics, camera }) {
   const walks = buildNetwork(world.mapWays ?? [], toLocal, (way) => {
     const walk = WALK_CLASSES[way.type];
     if (!walk || way.tunnel || way.area) return null;
-    return { ...walk, width: way.width ?? (walk.sidewalk ? 6 : 1.5), bridge: Boolean(way.bridge) };
+    return { ...walk, width: way.width ?? (walk.sidewalk ? P.sidewalkWidth : P.footwayWidth), bridge: Boolean(way.bridge) };
   });
   // Walking ignores one-way streets.
   for (const edge of walks.edges) edge.oneway = 0;
 
   // Built-up land: streets there have cars parked along them.
-  const urban = createAreaIndex(world.mapAreas, URBAN_AREA_KINDS, toLocal);
+  const urban = createAreaIndex(world.mapAreas, LIFE.urbanAreaKinds, toLocal);
+  const town = createAreaIndex(world.mapAreas, P.townAreaKinds, toLocal);
+  const noParking = createAreaIndex(world.mapAreas, K.forbiddenAreaKinds, toLocal);
+  const water = createWaterIndex(world);
+
+  // Where people may walk: per edge a weight factor and, for streets without an OSM footway,
+  // which sides (bit 1: right of the edge's own direction, bit 2: left) have walkers.
+  const scratchPose = {};
+  const sideBit = (side) => (side > 0 ? 1 : 2);
+  const footwayAlong = (x, z, dx, dz) => walks.near(x, z, P.parallelFootway + 2).some((other) => {
+    if (other.props.sidewalk || other.way.type === "steps") return false;
+    let best = Infinity; let bestIndex = 0;
+    for (let i = 0; i < other.points.length - 1; i++) {
+      const a = other.points[i]; const b = other.points[i + 1];
+      const ex = b.x - a.x; const ez = b.z - a.z;
+      const t = Math.max(0, Math.min(1, ((x - a.x) * ex + (z - a.z) * ez) / (ex * ex + ez * ez || 1)));
+      const d = Math.hypot(a.x + ex * t - x, a.z + ez * t - z);
+      if (d < best) { best = d; bestIndex = i; }
+    }
+    if (best > P.parallelFootway) return false;
+    const a = other.points[bestIndex]; const b = other.points[bestIndex + 1];
+    const length = Math.hypot(b.x - a.x, b.z - a.z) || 1;
+    return Math.abs(((b.x - a.x) * dx + (b.z - a.z) * dz) / length) > 0.8;
+  });
+  for (const edge of walks.edges) {
+    const samples = [];
+    for (let along = Math.min(4, edge.length / 2); along < edge.length; along += 12) samples.push(sampleEdge(edge, along, {}));
+    if (!samples.length) samples.push(sampleEdge(edge, edge.length / 2, {}));
+    if (edge.props.sidewalk) {
+      let sides = 0;
+      for (const side of [1, -1]) {
+        const offset = edge.props.width / 2 + P.sidewalkOffset;
+        let inTown = 0; let wet = false; let footway = 0;
+        for (const pose of samples) {
+          const x = pose.x - pose.dz * offset * side; const z = pose.z + pose.dx * offset * side;
+          if (water.contains(x, z)) wet = true;
+          if (P.townReach.some((reach) => town.contains(pose.x - pose.dz * (offset + reach) * side, pose.z + pose.dx * (offset + reach) * side))) inTown++;
+          if (footwayAlong(x, z, pose.dx, pose.dz)) footway++;
+        }
+        if (!wet && !edge.props.bridge && inTown * 2 >= samples.length && footway * 2 < samples.length) sides |= sideBit(side);
+      }
+      edge.walkSides = sides;
+      edge.walkFactor = sides ? 1 : 0;
+    } else {
+      const inTown = samples.some((pose) => town.contains(pose.x, pose.z) ||
+        P.townReach.some((reach) => town.contains(pose.x - pose.dz * reach, pose.z + pose.dx * reach) || town.contains(pose.x + pose.dz * reach, pose.z - pose.dx * reach)));
+      edge.walkFactor = inTown ? 1 : (P.remoteWeight[edge.way.type] ?? 0.2);
+    }
+  }
 
   const surfaceAt = (x, z, nearY, bridge) => {
     if (nearY === null) nearY = world.heightAt(x, z) + (bridge ? 30 : 0);
@@ -70,9 +262,9 @@ export async function createLife({ scene, world, physics, camera }) {
   };
 
   // --- shared state -------------------------------------------------------------------------
-  const fleet = await createCarFleet(420);
+  const fleet = await createCarFleet(T.fleetCapacity);
   scene.add(fleet.mesh);
-  const crowd = createCrowdMesh(260);
+  const crowd = createCrowdMesh(P.crowdCapacity);
   scene.add(crowd.mesh);
 
   const state = {
@@ -98,7 +290,7 @@ export async function createLife({ scene, world, physics, camera }) {
     const { width } = edge.props;
     if (edge.oneway) {
       const lanes = Math.max(1, edge.props.lanes || (width > 7 ? 2 : 1));
-      const laneWidth = Math.min(3.5, width / lanes);
+      const laneWidth = Math.min(T.maxLaneWidth, width / lanes);
       const index = Math.min(lane, lanes - 1);
       // Counted from the right: lane 0 is the rightmost.
       return width / 2 - laneWidth * (index + 0.5);
@@ -118,8 +310,8 @@ export async function createLife({ scene, world, physics, camera }) {
     const agent = {
       id: nextCarId++,
       paint: randomPaint(random),
-      lane: random() < 0.75 ? 0 : 1,
-      temper: 0.88 + random() * 0.22,
+      lane: random() < T.rightLaneShare ? 0 : 1,
+      temper: T.temperMin + random() * T.temperRange,
       speed: 0,
       y: null,
       yaw: 0,
@@ -129,17 +321,18 @@ export async function createLife({ scene, world, physics, camera }) {
       body: null,
     };
     agent.follower = new PathFollower({
-      cornerRadius: 7,
+      cornerRadius: T.cornerRadius,
       offsetFor: (e, f) => laneOffset(e, f, agent.lane),
       chooseNext: (e, f) => pickExit(exitsAt(e, f), random, carExitWeight),
     }).place(edge, forward, s);
-    agent.speed = edge.props.speed * 0.7;
+    agent.speed = edge.props.speed * T.startSpeedFactor;
     return agent;
   }
 
   function addCarBody(agent) {
     const body = physics.createRigidBody(RAPIER.RigidBodyDesc.kinematicPositionBased()
       .setTranslation(agent.follower.x, agent.y ?? 0, agent.follower.z));
+    body.userData = { car: true };
     physics.createCollider(RAPIER.ColliderDesc.cuboid(CAR_HALF_WIDTH, 0.6, CAR_HALF_LENGTH).setTranslation(0, 0.85, 0), body);
     agent.body = body;
   }
@@ -154,8 +347,16 @@ export async function createLife({ scene, world, physics, camera }) {
   const candidateFocus = new THREE.Vector3(Infinity, 0, 0);
 
   function refreshCandidates(focus) {
-    roadCandidates = roads.near(focus.x, focus.z, 460).map((edge) => ({ edge, weight: edge.props.weight * edge.length }));
-    walkCandidates = walks.near(focus.x, focus.z, 230).map((edge) => ({ edge, weight: edge.props.weight * edge.length }));
+    roadCandidates = roads.near(focus.x, focus.z, T.candidateRadius).map((edge) => ({ edge, weight: edge.props.weight * edge.length }));
+    walkCandidates = walks.near(focus.x, focus.z, P.candidateRadius)
+      .filter((edge) => edge.walkFactor > 0)
+      .map((edge) => ({ edge, weight: edge.props.weight * edge.walkFactor * edge.length }));
+    // Only the part of each edge within the radius counts (the index returns whole grid cells).
+    const radius = P.candidateRadius;
+    walkCapacity = walkCandidates.reduce((sum, { edge, weight }) => {
+      const inside = edge.points.filter((point) => Math.hypot(point.x - focus.x, point.z - focus.z) < radius).length;
+      return sum + weight * inside / edge.points.length;
+    }, 0) / P.weightedMetresPerPerson;
     candidateFocus.copy(focus);
     candidateTime = 0;
   }
@@ -173,17 +374,17 @@ export async function createLife({ scene, world, physics, camera }) {
 
   function trySpawnCar(focus) {
     const edge = pickWeighted(roadCandidates);
-    if (!edge || edge.length < 8) return;
+    if (!edge || edge.length < T.minEdgeLength) return;
     const forward = canTravel(edge, true) && (!canTravel(edge, false) || random() < 0.5);
     if (!canTravel(edge, forward)) return;
     const s = random() * edge.length;
     const pose = sampleTravel(edge, forward, s, {});
     const distance = Math.hypot(pose.x - focus.x, pose.z - focus.z);
-    if (distance < 140 || distance > 440) return;
+    if (distance < T.spawnMinDistance || distance > T.spawnMaxDistance) return;
     const y = surfaceAt(pose.x, pose.z, null, edge.props.bridge);
-    if (distance < 300 && inView(pose.x, y + 1, pose.z, 3)) return;
+    if (distance < T.spawnHiddenWithin && inView(pose.x, y + 1, pose.z, 3)) return;
     for (const other of cars) {
-      if (Math.hypot(other.follower.x - pose.x, other.follower.z - pose.z) < 22) return;
+      if (Math.hypot(other.follower.x - pose.x, other.follower.z - pose.z) < T.minSpacing) return;
     }
     const agent = createCarAgent(edge, forward, s);
     agent.y = y;
@@ -194,7 +395,7 @@ export async function createLife({ scene, world, physics, camera }) {
   const scratch = {};
 
   function updateCars(dt, focus, players) {
-    const wantedCars = state.enabled ? Math.round(34 * state.trafficDensity * trafficAtHour(environmentHours)) : 0;
+    const wantedCars = state.enabled ? Math.round(T.maxCars * state.trafficDensity * trafficAtHour(environmentHours)) : 0;
     if (cars.length < wantedCars && roadCandidates.length) {
       for (let attempt = 0; attempt < 3; attempt++) trySpawnCar(focus);
     }
@@ -209,8 +410,8 @@ export async function createLife({ scene, world, physics, camera }) {
       const agent = cars[index];
       const follower = agent.follower;
       const distanceToFocus = Math.hypot(follower.x - focus.x, follower.z - focus.z);
-      const surplus = cars.length > wantedCars + 2 && distanceToFocus > 200 && !inView(follower.x, agent.y + 1, follower.z, 3);
-      if (!follower.alive || distanceToFocus > 540 || surplus) {
+      const surplus = cars.length > wantedCars + 2 && distanceToFocus > T.surplusDistance && !inView(follower.x, agent.y + 1, follower.z, 3);
+      if (!follower.alive || distanceToFocus > T.despawnDistance || surplus) {
         removeCarBody(agent);
         cars.splice(index, 1);
         continue;
@@ -223,9 +424,9 @@ export async function createLife({ scene, world, physics, camera }) {
       if (!follower.curve) {
         const here = sampleTravel(edge, follower.forward, follower.s, scratch);
         const hx = here.dx; const hz = here.dz;
-        const ahead = sampleTravel(edge, follower.forward, Math.min(edge.length, follower.s + 18), scratch);
+        const ahead = sampleTravel(edge, follower.forward, Math.min(edge.length, follower.s + T.bendLookAhead), scratch);
         const bend = Math.acos(Math.max(-1, Math.min(1, hx * ahead.dx + hz * ahead.dz)));
-        target = Math.min(target, THREE.MathUtils.lerp(cruise, 5, Math.min(1, bend / 1.2)));
+        target = Math.min(target, THREE.MathUtils.lerp(cruise, T.bendSpeed, Math.min(1, bend / 1.2)));
       }
 
       // The junction ahead: slow down for the turn, give way to bigger roads and to the right.
@@ -233,9 +434,9 @@ export async function createLife({ scene, world, physics, camera }) {
       const toNode = follower.distanceToNode();
       if (next && !follower.curve) {
         const turn = next.angle ?? 0;
-        const turnSpeed = turn > 2.6 ? 2.5 : THREE.MathUtils.lerp(cruise, 4.5, Math.min(1, turn / (Math.PI / 2)));
-        target = Math.min(target, Math.sqrt(turnSpeed * turnSpeed + 2 * 2.2 * Math.max(0, toNode - 7)));
-        if (toNode < 24 && agent.waited < 4) {
+        const turnSpeed = turn > 2.6 ? T.uTurnSpeed : THREE.MathUtils.lerp(cruise, T.turnSpeed, Math.min(1, turn / (Math.PI / 2)));
+        target = Math.min(target, Math.sqrt(turnSpeed * turnSpeed + 2 * T.junctionDeceleration * Math.max(0, toNode - 7)));
+        if (toNode < T.yieldDistance && agent.waited < T.maxWaitBeforeIgnoring) {
           const node = follower.forward ? edge.to : edge.from;
           const end = sampleTravel(edge, follower.forward, edge.length, scratch);
           const rightX = -end.dz; const rightZ = end.dx;
@@ -260,7 +461,7 @@ export async function createLife({ scene, world, physics, camera }) {
             }
           }
           if (yieldTo) {
-            target = Math.min(target, Math.sqrt(2 * 3 * Math.max(0, toNode - 8)));
+            target = Math.min(target, Math.sqrt(2 * T.yieldDeceleration * Math.max(0, toNode - 8)));
           }
         }
       }
@@ -273,24 +474,24 @@ export async function createLife({ scene, world, physics, camera }) {
         const rx = obstacle.x - follower.x;
         const rz = obstacle.z - follower.z;
         const along = rx * dirX + rz * dirZ;
-        if (along <= 0 || along > 45) continue;
+        if (along <= 0 || along > T.lookAhead) continue;
         const lateral = Math.abs(rx * -dirZ + rz * dirX);
         const reach = CAR_HALF_WIDTH + (obstacle.person ? 0.5 : CAR_HALF_WIDTH) + 0.25;
         if (lateral > reach) continue;
         gap = Math.min(gap, along - CAR_HALF_LENGTH - obstacle.half);
       }
       if (gap < Infinity) {
-        const safe = Math.max(0, gap - 2.5);
-        target = Math.min(target, Math.min(safe / 1.1, Math.sqrt(2 * 4 * safe)));
+        const safe = Math.max(0, gap - T.stopGap);
+        target = Math.min(target, Math.min(safe / T.followTime, Math.sqrt(2 * T.followDeceleration * safe)));
       }
 
       // Waiting too long (a deadlock at a junction) lets the car creep on.
       if (target < 0.3 && agent.speed < 0.3) agent.waited += dt;
       else agent.waited = Math.max(0, agent.waited - dt * 2);
-      if (agent.waited > 6) agent.waited = 0;
+      if (agent.waited > T.deadlockSeconds) agent.waited = 0;
 
-      if (agent.speed < target) agent.speed = Math.min(target, agent.speed + 2.2 * dt);
-      else agent.speed = Math.max(target, agent.speed - (agent.speed - target > 3 ? 6 : 3.5) * dt);
+      if (agent.speed < target) agent.speed = Math.min(target, agent.speed + T.acceleration * dt);
+      else agent.speed = Math.max(target, agent.speed - (agent.speed - target > 3 ? T.hardBraking : T.braking) * dt);
       agent.brake = target < agent.speed - 0.4 || agent.speed < 0.2 ? 1 : 0;
       if (next && next.angle !== undefined) agent.turnAngle = next.angle;
       follower.advance(agent.speed * dt);
@@ -306,7 +507,7 @@ export async function createLife({ scene, world, physics, camera }) {
       agent.pitch = Math.atan2(front - back, 2.9);
       agent.yaw = Math.atan2(-follower.dx, -follower.dz);
 
-      const wantsBody = distanceToFocus < 160;
+      const wantsBody = distanceToFocus < T.bodyDistance;
       if (wantsBody && !agent.body) addCarBody(agent);
       else if (!wantsBody && agent.body) removeCarBody(agent);
       if (agent.body) {
@@ -340,23 +541,42 @@ export async function createLife({ scene, world, physics, camera }) {
     ));
   }
 
+  /** Street spots left out, by reason (for debugParked). */
+  const parkedRejects = {};
+  const reject = (reason) => { parkedRejects[reason] = (parkedRejects[reason] ?? 0) + 1; };
   function parkedOnStreet(edge) {
     const list = [];
-    if (!PARKED_STREET_TYPES.has(edge.way.type) || edge.length < 20) return list;
+    const occupancy = K.occupancy[edge.way.type];
+    if (!occupancy || edge.length < K.minStreetLength || edge.props.bridge || edge.props.width < K.minStreetWidth) { reject("street"); return list; }
+    // A narrow street has cars along one side only (which one is fixed per street).
+    const sides = edge.props.width >= K.twoSidesMinWidth ? [1, -1] : [hash01(edge.way.id ?? edge.id, 5) < 0.5 ? 1 : -1];
+    // Footways crossing the street without a shared node: no parking right at the crossing.
+    const crossings = [];
+    for (const other of walks.near(sampleEdge(edge, edge.length / 2, scratchPose).x, scratchPose.z, edge.length / 2 + 10)) {
+      if (other.props.sidewalk || other.way === edge.way) continue;
+      for (let i = 0; i < other.points.length - 1; i++) {
+        for (let j = 0; j < edge.points.length - 1; j++) {
+          const hit = segmentHit(edge.points[j], edge.points[j + 1], other.points[i], other.points[i + 1]);
+          if (hit !== null) crossings.push(edge.cum[j] + hit * (edge.cum[j + 1] - edge.cum[j]));
+        }
+      }
+    }
     const mid = sampleEdge(edge, edge.length / 2, {});
     // Built-up land usually stops at the street, so look beside it rather than on it.
     const builtUp = edge.way.type === "living_street" || [12, 25].some((reach) => [1, -1].some((side) =>
       urban.contains(mid.x - mid.dz * reach * side, mid.z + mid.dx * reach * side)));
-    if (!builtUp) return list;
-    const occupancy = edge.way.type === "living_street" ? 0.5 : edge.way.type === "residential" ? 0.34 : 0.14;
+    if (!builtUp) { reject("notBuiltUp"); return list; }
     const roadField = world.roadNetwork;
-    for (let along = 9; along < edge.length - 9; along += 6.2) {
-      for (const side of [1, -1]) {
+    for (let along = K.streetEndMargin; along < edge.length - K.streetEndMargin; along += K.streetSpacing) {
+      if (crossings.some((at) => Math.abs(at - along) < K.crossingClearance)) { reject("crossing"); continue; }
+      for (const side of sides) {
         if (hash01(edge.id, Math.round(along * 10), side) > occupancy) continue;
         const pose = sampleEdge(edge, along, {});
-        const offset = edge.props.width / 2 + 0.55;
+        const offset = edge.props.width / 2 + K.kerbOffset;
         const x = pose.x - pose.dz * offset * side;
         const z = pose.z + pose.dx * offset * side;
+        // Not on lawns of parks, fields, in water …
+        if (noParking.contains(x, z) || water.contains(x, z)) { reject("area"); continue; }
         // Not on another carriageway (junctions, driveways); a footway beside it is fine.
         const sample = roadField?.sample(x, z);
         if (sample?.way && sample.way !== edge.way && sample.distance < 0.3 && DRIVE_CLASSES[sample.way.type]) continue;
@@ -380,10 +600,10 @@ export async function createLife({ scene, world, physics, camera }) {
     }
     const crossX = -dirZ; const crossZ = dirX;
     const span = Math.hypot(area.maxX - area.minX, area.maxZ - area.minZ) / 2 + 3;
-    const occupancy = 0.5 + hash01(area.index, 7) * 0.35;
+    const occupancy = K.lotOccupancyMin + hash01(area.index, 7) * K.lotOccupancyRange;
     const roadField = world.roadNetwork;
-    for (let row = -span; row <= span; row += 5.6) {
-      for (let column = -span; column <= span; column += 2.6) {
+    for (let row = -span; row <= span; row += K.lotRowSpacing) {
+      for (let column = -span; column <= span; column += K.lotColumnSpacing) {
         const x = area.x + dirX * column + crossX * row;
         const z = area.z + dirZ * column + crossZ * row;
         if (!insidePolygon(x, z, area.ring)) continue;
@@ -412,6 +632,7 @@ export async function createLife({ scene, world, physics, camera }) {
       const body = physics.createRigidBody(RAPIER.RigidBodyDesc.fixed()
         .setTranslation(car.x, y, car.z)
         .setRotation({ x: 0, y: Math.sin(car.yaw / 2), z: 0, w: Math.cos(car.yaw / 2) }));
+      body.userData = { car: true };
       physics.createCollider(RAPIER.ColliderDesc.cuboid(CAR_HALF_WIDTH, 0.6, CAR_HALF_LENGTH).setTranslation(0, 0.85, 0), body);
       car.body = body;
       kept.push(car);
@@ -426,12 +647,12 @@ export async function createLife({ scene, world, physics, camera }) {
     parkedTimer = 0;
     const wanted = new Set();
     if (state.enabled && state.parkedDensity > 0) {
-      for (const edge of roads.near(focus.x, focus.z, 240)) {
+      for (const edge of roads.near(focus.x, focus.z, K.radius - 20)) {
         const mid = sampleEdge(edge, edge.length / 2, scratch);
-        if (Math.hypot(mid.x - focus.x, mid.z - focus.z) < 260) wanted.add(`e${edge.id}`);
+        if (Math.hypot(mid.x - focus.x, mid.z - focus.z) < K.radius) wanted.add(`e${edge.id}`);
       }
       for (const area of parkingAreas) {
-        if (Math.hypot(area.x - focus.x, area.z - focus.z) < 260) wanted.add(`p${area.index}`);
+        if (Math.hypot(area.x - focus.x, area.z - focus.z) < K.radius) wanted.add(`p${area.index}`);
       }
     }
     for (const [key, list] of parkedSources) {
@@ -442,7 +663,7 @@ export async function createLife({ scene, world, physics, camera }) {
     let created = 0;
     for (const key of wanted) {
       // A few new sources per second: their wall tests and bodies cost a little.
-      if (parkedSources.has(key) || created >= 12) continue;
+      if (parkedSources.has(key) || created >= K.newSourcesPerSecond) continue;
       const source = key[0] === "e"
         ? parkedOnStreet(roads.edges[Number(key.slice(1))])
         : parkedInLot(parkingAreas[Number(key.slice(1))]);
@@ -455,27 +676,46 @@ export async function createLife({ scene, world, physics, camera }) {
   // --- pedestrians --------------------------------------------------------------------------
   const people = [];
   let walkCandidates = [];
+  let walkCapacity = 0;
 
-  function walkOffset(person, edge) {
-    if (edge.props.sidewalk) return person.side * (edge.props.width / 2 + 1.45);
+  function walkOffset(person, edge, forward) {
+    if (edge.props.sidewalk) {
+      // The person's side in the edge's own direction; switch over where that side is closed.
+      let side = forward ? person.side : -person.side;
+      if (!(edge.walkSides & sideBit(side))) side = -side;
+      return (forward ? side : -side) * (edge.props.width / 2 + P.sidewalkOffset);
+    }
     return person.side * Math.min(edge.props.width * 0.25, 0.45) * person.jitter;
   }
 
   function walkExitWeight(exit) {
     const straight = (1 + Math.cos(exit.angle)) / 2;
-    return exit.edge.props.weight * (0.35 + straight) * (exit.angle > 2.9 ? 0.05 : 1);
+    // A U-turn keeps a little weight, so a dead end of allowed paths turns people round.
+    const uTurn = exit.angle > 2.9;
+    return exit.edge.props.weight * (uTurn ? 1 : exit.edge.walkFactor) * (0.35 + straight) * (uTurn ? 0.05 : 1);
+  }
+
+  // People beside a street (no OSM footway) can be led into a wall the OSM data does not know
+  // about (a building on the pavement line, a fence): that side of the edge is closed then.
+  const personBall = new RAPIER.Ball(0.25);
+  const isCarCollider = (collider) => Boolean(collider.parent()?.userData?.car);
+  function walksIntoWall(person) {
+    return Boolean(physics.intersectionWithShape(
+      { x: person.x, y: person.y + 1, z: person.z }, { x: 0, y: 0, z: 0, w: 1 }, personBall,
+      undefined, WALL_QUERY_GROUPS, undefined, undefined, (collider) => !isCarCollider(collider),
+    ));
   }
 
   function trySpawnPerson(focus) {
     const edge = pickWeighted(walkCandidates);
-    if (!edge || edge.length < 3) return;
+    if (!edge || edge.length < P.minEdgeLength) return;
     const s = random() * edge.length;
     const forward = random() < 0.5;
     const person = {
       side: random() < 0.5 ? 1 : -1,
       jitter: random(),
       look: randomLook(random),
-      pace: 1.05 + random() * 0.5,
+      pace: P.paceMin + random() * P.paceRange,
       speed: 0,
       phase: random() * Math.PI * 2,
       stride: 0,
@@ -485,23 +725,25 @@ export async function createLife({ scene, world, physics, camera }) {
       y: null,
     };
     person.follower = new PathFollower({
-      cornerRadius: 1.6,
-      offsetFor: (e) => walkOffset(person, e),
+      cornerRadius: P.cornerRadius,
+      offsetFor: (e, f) => walkOffset(person, e, f),
       chooseNext: (e, f) => pickExit(exitsAt(e, f), random, walkExitWeight),
     }).place(edge, forward, s);
     const { x, z } = person.follower;
     const distance = Math.hypot(x - focus.x, z - focus.z);
-    if (distance < 35 || distance > 230) return;
+    if (distance < P.spawnMinDistance || distance > P.spawnMaxDistance) return;
     const y = surfaceAt(x, z, null, edge.props.bridge);
-    if (distance < 90 && inView(x, y + 1, z, 1)) return;
+    if (distance < P.spawnHiddenWithin && inView(x, y + 1, z, 1)) return;
     person.x = x;
     person.z = z;
     person.y = y;
+    person.wallTimer = random() * P.wallCheckSeconds;
+    if (edge.props.sidewalk && walksIntoWall(person)) return;
     people.push(person);
   }
 
   function updatePeople(dt, focus, playerCar) {
-    const wantedPeople = state.enabled ? Math.round(150 * state.pedestrianDensity * pedestriansAtHour(environmentHours) * weatherPeople) : 0;
+    const wantedPeople = state.enabled ? Math.round(Math.min(P.maxPeople, walkCapacity) * state.pedestrianDensity * pedestriansAtHour(environmentHours) * weatherPeople) : 0;
     if (people.length < wantedPeople && walkCandidates.length) {
       for (let attempt = 0; attempt < 4; attempt++) trySpawnPerson(focus);
     }
@@ -509,14 +751,14 @@ export async function createLife({ scene, world, physics, camera }) {
       const person = people[index];
       const follower = person.follower;
       const distance = Math.hypot(follower.x - focus.x, follower.z - focus.z);
-      const surplus = people.length > wantedPeople + 3 && distance > 70 && !inView(person.x, person.y + 1, person.z, 1);
-      if (!follower.alive || distance > 270 || surplus) {
+      const surplus = people.length > wantedPeople + 3 && distance > P.surplusDistance && !inView(person.x, person.y + 1, person.z, 1);
+      if (!follower.alive || distance > P.despawnDistance || surplus) {
         people.splice(index, 1);
         continue;
       }
       // Now and then someone stops for a while (a shop window, a chat, the phone).
       if (person.pause > 0) person.pause -= dt;
-      else if (random() < dt * 0.012) person.pause = 2 + random() * 7;
+      else if (random() < dt * P.pauseChance) person.pause = P.pauseMin + random() * P.pauseRange;
 
       // Step aside from a car coming at them.
       let target = person.pause > 0 ? 0 : person.pace;
@@ -528,8 +770,8 @@ export async function createLife({ scene, world, physics, camera }) {
         const lateral = rx * -playerCar.dirZ + rz * playerCar.dirX;
         if (along > -1 && along < 6 + playerCar.speed * 1.2 && Math.abs(lateral) < 2.6) {
           const sign = lateral >= 0 ? 1 : -1;
-          person.dodgeX += -playerCar.dirZ * sign * 4.5 * dt;
-          person.dodgeZ += playerCar.dirX * sign * 4.5 * dt;
+          person.dodgeX += -playerCar.dirZ * sign * P.dodgeSpeed * dt;
+          person.dodgeZ += playerCar.dirX * sign * P.dodgeSpeed * dt;
           target = 0;
           dodge = true;
         }
@@ -548,6 +790,24 @@ export async function createLife({ scene, world, physics, camera }) {
       person.z = follower.z + person.dodgeZ;
       person.y = surfaceAt(person.x, person.z, person.y, follower.edge.props.bridge);
       person.yaw = Math.atan2(-follower.dx, -follower.dz);
+
+      // Beside a street: walked into a wall? Close that side of the street for everyone.
+      person.wallTimer -= dt;
+      if (person.wallTimer <= 0) {
+        person.wallTimer = P.wallCheckSeconds;
+        const edge = follower.edge;
+        if (!follower.curve && edge.props.sidewalk && walksIntoWall(person)) {
+          const along = sampleTravel(edge, follower.forward, follower.s, scratch);
+          const physicalSide = ((person.x - along.x) * -along.dz + (person.z - along.z) * along.dx) > 0 ? 1 : -1;
+          // physicalSide is relative to the travel direction; turn it into the edge's own frame.
+          edge.walkSides &= ~sideBit(follower.forward ? physicalSide : -physicalSide);
+          if (!edge.walkSides) edge.walkFactor = 0;
+          if (!inView(person.x, person.y + 1, person.z, 1)) {
+            people.splice(index, 1);
+            continue;
+          }
+        }
+      }
     }
   }
 
@@ -579,11 +839,11 @@ export async function createLife({ scene, world, physics, camera }) {
     update(dt, focus, { players = [], playerCar = null, env = {} } = {}) {
       dt = Math.min(dt, 0.1);
       environmentHours = env.hours ?? 12;
-      weatherPeople = env.weather === "rain" ? 0.35 : env.weather === "fog" ? 0.7 : 1;
+      weatherPeople = P.weather[env.weather] ?? 1;
       projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
       frustum.setFromProjectionMatrix(projection);
       candidateTime += dt;
-      if (candidateTime > 2 || candidateFocus.distanceTo(focus) > 60) refreshCandidates(focus);
+      if (candidateTime > T.candidateRefreshSeconds || candidateFocus.distanceTo(focus) > T.candidateRefreshDistance) refreshCandidates(focus);
       updateParked(dt, focus);
       updateCars(dt, focus, players);
       updatePeople(dt, focus, playerCar);
@@ -613,17 +873,18 @@ export async function createLife({ scene, world, physics, camera }) {
     },
     /** For DevTools: how the parked cars around (x, z) came out. */
     debugParked(x, z) {
-      const out = { sources: parkedSources.size, lots: 0, lotSpots: 0, streets: 0, streetSpots: 0, blocked: 0 };
+      // `rejects`: street spots left out so far, by reason (narrow street, not built up, crossing, land use).
+      const out = { sources: parkedSources.size, lots: 0, lotSpots: 0, streets: 0, streetSpots: 0, blocked: 0, rejects: { ...parkedRejects } };
       for (const area of parkingAreas) {
-        if (Math.hypot(area.x - x, area.z - z) > 260) continue;
+        if (Math.hypot(area.x - x, area.z - z) > K.radius) continue;
         out.lots++;
         const list = parkedInLot(area);
         out.lotSpots += list.length;
         for (const car of list) if (blockedByWall(car.x, surfaceAt(car.x, car.z, null, false) + 0.03, car.z, car.yaw)) out.blocked++;
       }
-      for (const edge of roads.near(x, z, 240)) {
+      for (const edge of roads.near(x, z, K.radius - 20)) {
         const list = parkedOnStreet(edge);
-        if (PARKED_STREET_TYPES.has(edge.way.type)) out.streets++;
+        if (K.occupancy[edge.way.type]) out.streets++;
         out.streetSpots += list.length;
       }
       return out;

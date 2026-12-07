@@ -1,6 +1,29 @@
+import { tunable } from "./tuning.js";
+
 const CELL_SIZE = 200;
-const MAJOR_ROADS = new Set(["motorway", "trunk", "primary", "secondary"]);
-const HIDDEN_WAY_TYPES = new Set(["steps", "corridor", "platform"]);
+
+/** game.json "minimap.style": what the minimap draws and in which colours (CSS colours, px). */
+const STYLE = tunable("minimap.style", {
+  majorRoads: new Set(["motorway", "trunk", "primary", "secondary"]),
+  pathTypes: new Set(["footway", "path", "cycleway", "track", "bridleway", "pedestrian"]),
+  hiddenWayTypes: new Set(["steps", "corridor", "platform"]),
+  background: "#1d2821",
+  water: "rgba(86,140,165,.85)",
+  forest: "rgba(52,84,58,.75)",
+  building: "rgba(150,140,125,.42)",
+  waterway: "rgba(96,150,180,.9)",
+  /** Waterway line width: its OSM width times this, at least waterwayMinWidth. */
+  waterwayWidthScale: 0.35,
+  waterwayMinWidth: 1.2,
+  majorRoad: { color: "rgba(232,226,200,.9)", width: 3 },
+  path: { color: "rgba(190,195,181,.35)", width: 1 },
+  road: { color: "rgba(196,200,186,.72)", width: 2 },
+  player: "#e74d45",
+  playerOutline: "#fff",
+  label: "rgba(255,255,255,.72)",
+});
+const MAJOR_ROADS = STYLE.majorRoads;
+const HIDDEN_WAY_TYPES = STYLE.hiddenWayTypes;
 
 /**
  * Spatial index of map features in local coordinates, so each frame only touches
@@ -52,15 +75,12 @@ function buildIndex(world, mapData) {
 }
 
 function featureStyle(feature) {
-  if (feature.kind === "water") return { fill: "rgba(86,140,165,.85)" };
-  if (feature.kind === "forest") return { fill: "rgba(52,84,58,.75)" };
-  if (feature.kind === "building") return { fill: "rgba(150,140,125,.42)" };
-  if (feature.kind === "waterway") return { stroke: "rgba(96,150,180,.9)", width: Math.max(1.2, feature.width * 0.35) };
-  if (MAJOR_ROADS.has(feature.kind)) return { stroke: "rgba(232,226,200,.9)", width: 3 };
-  if (["footway", "path", "cycleway", "track", "bridleway", "pedestrian"].includes(feature.kind)) {
-    return { stroke: "rgba(190,195,181,.35)", width: 1 };
-  }
-  return { stroke: "rgba(196,200,186,.72)", width: 2 };
+  if (feature.kind === "water") return { fill: STYLE.water };
+  if (feature.kind === "forest") return { fill: STYLE.forest };
+  if (feature.kind === "building") return { fill: STYLE.building };
+  if (feature.kind === "waterway") return { stroke: STYLE.waterway, width: Math.max(STYLE.waterwayMinWidth, feature.width * STYLE.waterwayWidthScale) };
+  const line = MAJOR_ROADS.has(feature.kind) ? STYLE.majorRoad : STYLE.pathTypes.has(feature.kind) ? STYLE.path : STYLE.road;
+  return { stroke: line.color, width: line.width };
 }
 
 export function createMinimap(app, world, config = {}) {
@@ -115,7 +135,7 @@ export function createMinimap(app, world, config = {}) {
       context.beginPath();
       context.arc(cx, cy, width / 2 - 2, 0, Math.PI * 2);
       context.clip();
-      context.fillStyle = "#1d2821";
+      context.fillStyle = STYLE.background;
       context.fillRect(0, 0, width, height);
       if (rotateWithCar) {
         context.translate(cx, cy);
@@ -162,14 +182,14 @@ export function createMinimap(app, world, config = {}) {
       context.lineTo(playerRadius, playerRadius);
       context.lineTo(-playerRadius, playerRadius);
       context.closePath();
-      context.fillStyle = "#e74d45";
+      context.fillStyle = STYLE.player;
       context.fill();
-      context.strokeStyle = "#fff";
+      context.strokeStyle = STYLE.playerOutline;
       context.lineWidth = 2;
       context.stroke();
       context.restore();
 
-      context.fillStyle = "rgba(255,255,255,.72)";
+      context.fillStyle = STYLE.label;
       context.font = "11px Inter, system-ui";
       context.fillText(`${Math.round(rangeMeters)} m`, 12, height - 12);
     },

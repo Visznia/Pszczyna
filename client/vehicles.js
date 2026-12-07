@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { tunable } from "./tuning.js";
 
 /**
  * Other people's cars (traffic and parked cars) as one InstancedMesh. The geometry is the
@@ -16,20 +17,35 @@ const near = (color, r, g, b, tolerance = 0.04) =>
   Math.abs(color[0] - r) < tolerance && Math.abs(color[1] - g) < tolerance && Math.abs(color[2] - b) < tolerance;
 
 /** Car colours as seen on Polish roads: mostly grey, silver, black, white; some colour. */
-const PAINTS = [
-  [0x9ea3a8, 14], [0x55595e, 12], [0x15171a, 12], [0xe9e9e6, 12], [0x2c3e5c, 7], [0x7d0f14, 5],
-  [0x1f3b2c, 3], [0x8c8270, 3], [0x3c6ea8, 3], [0xb7b9b5, 8], [0x5b2a1f, 2], [0xc95a18, 1],
-  [0x23262b, 8], [0x6e7378, 6], [0xd8cfb8, 2],
-];
-const PAINT_TOTAL = PAINTS.reduce((sum, [, weight]) => sum + weight, 0);
+const VEHICLES = tunable("vehicles", {
+  /** NPC car paints with relative weights. */
+  paints: [
+    { color: "#9ea3a8", weight: 14 },
+    { color: "#55595e", weight: 12 },
+    { color: "#15171a", weight: 12 },
+    { color: "#e9e9e6", weight: 12 },
+    { color: "#2c3e5c", weight: 7 },
+    { color: "#7d0f14", weight: 5 },
+    { color: "#1f3b2c", weight: 3 },
+    { color: "#8c8270", weight: 3 },
+    { color: "#3c6ea8", weight: 3 },
+    { color: "#b7b9b5", weight: 8 },
+    { color: "#5b2a1f", weight: 2 },
+    { color: "#c95a18", weight: 1 },
+    { color: "#23262b", weight: 8 },
+    { color: "#6e7378", weight: 6 },
+    { color: "#d8cfb8", weight: 2 },
+  ],
+});
 
 export function randomPaint(random) {
-  let roll = random() * PAINT_TOTAL;
-  for (const [color, weight] of PAINTS) {
+  const paints = VEHICLES.paints;
+  let roll = random() * paints.reduce((sum, paint) => sum + paint.weight, 0);
+  for (const { color, weight } of paints) {
     roll -= weight;
     if (roll < 0) return new THREE.Color(color);
   }
-  return new THREE.Color(PAINTS[0][0]);
+  return new THREE.Color(paints[0].color);
 }
 
 /**

@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { sharedUniforms } from "./materialShaders.js";
+import { tunable } from "./tuning.js";
 
 /**
  * Low-poly people drawn as one InstancedMesh: a body built from simple solids (1.75 m tall,
@@ -146,21 +147,26 @@ export function createHumanMaterial() {
 }
 
 /** Plausible clothes and looks for Polish streets, drawn from `random` ([0, 1)). */
-const TOPS = [0x2d3a4f, 0x4a4a4a, 0x7b1e24, 0xd9d4c8, 0x1f4a32, 0x2a5f8f, 0x8a6d3b, 0x3b3b5c, 0xb04a2a, 0x6b7b8c, 0x1b1b1d, 0xc9b28f, 0x5c2d50, 0xe0e0dc];
-const BOTTOMS = [0x1f2a44, 0x2b2b2b, 0x3b4c66, 0x4a3f35, 0x5f5a52, 0x15181e, 0x6d6a64, 0x2f3d52];
-const SKINS = [0xf1c8a8, 0xe6b894, 0xd9a57f, 0xc68c63, 0xf5d3bb, 0xa8714d];
-const HAIRS = [0x2a1d14, 0x4a3221, 0x6b4a2e, 0x9c7a4c, 0xc9b38a, 0x8f8f8f, 0x151313, 0xd8d2c6];
+const LOOKS = tunable("humans", {
+  tops: ["#2d3a4f", "#4a4a4a", "#7b1e24", "#d9d4c8", "#1f4a32", "#2a5f8f", "#8a6d3b", "#3b3b5c", "#b04a2a", "#6b7b8c", "#1b1b1d", "#c9b28f", "#5c2d50", "#e0e0dc"],
+  bottoms: ["#1f2a44", "#2b2b2b", "#3b4c66", "#4a3f35", "#5f5a52", "#15181e", "#6d6a64", "#2f3d52"],
+  skins: ["#f1c8a8", "#e6b894", "#d9a57f", "#c68c63", "#f5d3bb", "#a8714d"],
+  hairs: ["#2a1d14", "#4a3221", "#6b4a2e", "#9c7a4c", "#c9b38a", "#8f8f8f", "#151313", "#d8d2c6"],
+  /** Extra width of people dressed for winter (chance, added width). */
+  winterChance: 0.15,
+  winterWidth: 0.05,
+});
 
 export function randomLook(random) {
   const pick = (list) => new THREE.Color(list[Math.floor(random() * list.length)]);
-  const winterish = random() < 0.15;
+  const winterish = random() < LOOKS.winterChance;
   return {
-    top: pick(TOPS).multiplyScalar(0.85 + random() * 0.3),
-    bottom: pick(BOTTOMS),
-    skin: pick(SKINS),
-    hair: pick(HAIRS),
+    top: pick(LOOKS.tops).multiplyScalar(0.85 + random() * 0.3),
+    bottom: pick(LOOKS.bottoms),
+    skin: pick(LOOKS.skins),
+    hair: pick(LOOKS.hairs),
     height: (random() < 0.5 ? 0.94 : 1.0) + random() * 0.08,
-    width: 0.92 + random() * 0.16 + (winterish ? 0.05 : 0),
+    width: 0.92 + random() * 0.16 + (winterish ? LOOKS.winterWidth : 0),
   };
 }
 
