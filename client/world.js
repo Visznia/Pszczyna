@@ -184,6 +184,20 @@ export function makeGroundLayer(mesh, order) {
   mesh.castShadow = false;
   return mesh;
 }
+
+/**
+ * Turns a material into water (shader `water` in materialShaders.js): a smooth dielectric
+ * that reflects the sky's environment map; colour, waves and ice come from the shader.
+ * `flow` marks river ribbons whose uv runs along the flow.
+ */
+export function makeWaterMaterial(material, flow = false) {
+  material.color.set(0xffffff);
+  material.roughness = 0.05;
+  material.metalness = 0;
+  material.userData.shader = "water";
+  material.userData.shaderParams = flow ? { flow: true } : null;
+  return material;
+}
 const WORLD_RENDER_CHUNK_SIZE = 512;
 // Base ground chunks: 16 × 16 cells of the 64 m grid, about 1 km (4 × 4 tiles), 512 triangles.
 const BASE_GROUND_CHUNK_CELLS = 16;
@@ -3477,6 +3491,7 @@ export class GameWorld {
       if (lawn) material.userData.shader = "ground";
       // Crops, rows and tramlines are drawn by the field shader from per-vertex field info.
       if (farmland) material.userData.shader = "field";
+      if (kind === "water") makeWaterMaterial(material, false);
       const mesh = new THREE.Mesh(geometry, material);
       mesh.receiveShadow = true;
       makeGroundLayer(mesh, (kind === "water" ? GROUND_ORDER.water : GROUND_ORDER.area) + rank);
@@ -5066,11 +5081,28 @@ export class GameWorld {
       groups.get(key).push(geometry);
     };
 
-    // Waterways stay flat ribbons just above the terrain.
+    // Waterways stay flat ribbons just above the terrain, drawn by the water shader with the
+    // ripples drifting downstream (OSM waterways point in their flow direction).
     const flat = new Map();
+    const rivers = new Map();
     for (const waterway of waterways) {
       const points = this.toLocalPolyline(waterway.points);
-      pushGrouped(flat, points, 0x528aa7, this.makeRoadStrip(points, waterway.width, 0.09));
+      const geometry = this.makeRoadStrip(points, waterway.width, 0.09);
+      if (geometry) {
+        // uv: metres along the flow, 0 → 1 across.
+        const uv = geometry.attributes.uv;
+        for (let index = 0; index < uv.count; index++) uv.setXY(index, uv.getX(index) * 5, index % 2);
+      }
+      pushGrouped(rivers, points, 0x528aa7, geometry);
+    }
+    for (const parts of rivers.values()) {
+      const geometry = mergeGeometries(parts, false);
+      for (const part of parts) part.dispose();
+      if (!geometry) continue;
+      const mesh = new THREE.Mesh(geometry, makeWaterMaterial(new THREE.MeshStandardMaterial({ side: THREE.DoubleSide }), true));
+      mesh.receiveShadow = true;
+      makeGroundLayer(mesh, GROUND_ORDER.water);
+      this.scene.add(mesh);
     }
 
     // Railways: ballast bed with two raised steel rails.
